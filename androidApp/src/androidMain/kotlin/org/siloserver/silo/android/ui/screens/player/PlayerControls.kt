@@ -59,6 +59,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -70,10 +72,19 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.siloserver.silo.android.ui.components.LeftToRight
 import org.siloserver.silo.android.ui.components.SeekIntervalIcon
+import org.siloserver.silo.common.R as CommonR
+import java.util.Locale
+import org.siloserver.silo.common.i18n.text
+import org.siloserver.silo.model.catalog.EpisodeLabel
 
 /**
  * Transport controls over the video, after iOS `MobilePlayerControls`:
@@ -110,10 +121,7 @@ fun PlayerControls(
     // the settings menu behind ⋯.
     hasQualityMenu: Boolean,
     chapters: List<org.siloserver.silo.model.catalog.VersionChapter> = emptyList(),
-    intro: org.siloserver.silo.model.catalog.TimeRange? = null,
-    credits: org.siloserver.silo.model.catalog.TimeRange? = null,
-    recap: org.siloserver.silo.model.catalog.TimeRange? = null,
-    preview: org.siloserver.silo.model.catalog.TimeRange? = null,
+    markers: org.siloserver.silo.domain.player.MarkerTimeline = org.siloserver.silo.domain.player.MarkerTimeline.EMPTY,
     isOrientationLocked: Boolean,
     orientationLockSupported: Boolean = true,
     tabletopMode: Boolean = false,
@@ -165,9 +173,23 @@ fun PlayerControls(
     // composable stays test-friendly and decoupled from the Cast SDK. The
     // modifier dresses it as a player disc.
     castSlot: @Composable (Modifier) -> Unit = {},
+    // Tabletop only: how far the time row and seek bar rise from the bottom of
+    // these controls, so a skip pill can sit above them. The lower pane spaces
+    // its rows to fit, so this is measured, not a constant.
+    onTabletopPillClearanceChanged: (Dp) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var isScrubbing by remember { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val latestClearanceReport by rememberUpdatedState(onTabletopPillClearanceChanged)
+    // [controls, bottom cluster]; either callback may land first, so each reports once both are known.
+    val clearanceCoordinates = remember { arrayOfNulls<LayoutCoordinates>(2) }
+    fun reportTabletopPillClearance() {
+        val controls = clearanceCoordinates[0]?.takeIf { it.isAttached } ?: return
+        val cluster = clearanceCoordinates[1]?.takeIf { it.isAttached } ?: return
+        val clusterTop = controls.localPositionOf(cluster, Offset.Zero).y
+        latestClearanceReport(with(density) { (controls.size.height - clusterTop).coerceAtLeast(0f).toDp() })
+    }
     val chromeAlpha by animateFloatAsState(
         targetValue = if (isScrubbing) 0.12f else 1f,
         animationSpec = tween(180),
@@ -182,7 +204,17 @@ fun PlayerControls(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .playerScrim(boost = scrimBoost),
+            .playerScrim(boost = scrimBoost)
+            .then(
+                if (tabletopMode) {
+                    Modifier.onGloballyPositioned {
+                        clearanceCoordinates[0] = it
+                        reportTabletopPillClearance()
+                    }
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         val contentModifier = if (tabletopMode) {
             Modifier
@@ -207,7 +239,6 @@ fun PlayerControls(
             // Pixel 9 Pro that is a 68dp "status bar" on top and a 36dp
             // "navigation bar" underneath, which dropped the toolbar a quarter
             // of the way down the screen and lifted the seek bar off the bottom.
-            val density = LocalDensity.current
             val layoutDirection = LocalLayoutDirection.current
             val safeDrawing = WindowInsets.safeDrawing
             val horizontalInset = with(density) {
@@ -260,16 +291,14 @@ fun PlayerControls(
                     onSeek = onSeek,
                     enabled = seekEnabled,
                     chapters = chapters,
-                    intro = intro,
-                    credits = credits,
-                    recap = recap,
-                    preview = preview,
+                    markers = markers,
                     onScrubbingChange = {
                         isScrubbing = it
                         onScrubbingChange(it)
                     },
                     thumbnail = scrubThumbnail,
                     onScrubTarget = onScrubTarget,
+                    playbackSpeed = playbackSpeed,
                 )
                 PlayerActionPillRow(
                     hasTracks = hasTracks,
@@ -299,7 +328,14 @@ fun PlayerControls(
                 ) {
                     topBar()
                     transport()
-                    bottom()
+                    Box(
+                        modifier = Modifier.onGloballyPositioned {
+                            clearanceCoordinates[1] = it
+                            reportTabletopPillClearance()
+                        },
+                    ) {
+                        bottom()
+                    }
                     TabletopUtilityRow(
                         playbackSpeed = playbackSpeed,
                         playbackSpeedEnabled = playbackSpeedEnabled,
@@ -375,7 +411,7 @@ private fun PlayerTopBar(
     ) {
         PlayerIconDisc(
             icon = Icons.AutoMirrored.Rounded.ArrowBack,
-            contentDescription = "Back",
+            contentDescription = stringResource(CommonR.string.common_back),
             onClick = onBack,
         )
         Column(
@@ -402,7 +438,7 @@ private fun PlayerTopBar(
         if (pictureInPictureAvailable) {
             PlayerIconDisc(
                 icon = Icons.Rounded.PictureInPictureAlt,
-                contentDescription = "Picture in picture",
+                contentDescription = stringResource(CommonR.string.player_controls_pictureInPicture),
                 onClick = onEnterPictureInPicture,
             )
         }
@@ -410,7 +446,13 @@ private fun PlayerTopBar(
         if (orientationLockSupported) {
             PlayerIconDisc(
                 icon = if (isOrientationLocked) Icons.Rounded.ScreenLockRotation else Icons.Rounded.ScreenRotation,
-                contentDescription = if (isOrientationLocked) "Landscape locked" else "Rotate freely",
+                contentDescription = stringResource(
+                    if (isOrientationLocked) {
+                        CommonR.string.player_controls_landscapeLocked
+                    } else {
+                        CommonR.string.player_orientation_rotateFreely
+                    },
+                ),
                 onClick = onToggleOrientationLock,
             )
         }
@@ -440,64 +482,68 @@ private fun PlayerTransportControls(
     modifier: Modifier = Modifier,
 ) {
     val showPlay = isPaused || !isPlaying
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(46.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PlayerDisc(
-            contentDescription = "Skip back $skipBackSeconds seconds",
-            onClick = onSkipBackward,
-            size = 54.dp,
-            enabled = seekEnabled,
+    // Transport stays left to right in every language: back on the left, as
+    // on the seek bar.
+    LeftToRight {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(46.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            SeekIntervalIcon(
-                forward = false,
-                seconds = skipBackSeconds,
-                contentDescription = null,
-                tint = PlayerChrome.Paper,
-                modifier = Modifier.size(31.dp),
-            )
-        }
-        // While loading, the spinner stands where the disc was; the slot still
-        // plays or pauses, so a stall never takes the control away.
-        PlayerDisc(
-            contentDescription = if (showPlay) "Play" else "Pause",
-            onClick = onPlayPause,
-            size = 70.dp,
-            enabled = playPauseEnabled,
-            fill = if (isLoading) Color.Transparent else PlayerChrome.Paper,
-            contentColor = PlayerChrome.Ink,
-            stroke = Color.Transparent,
-            stateDescription = "Loading".takeIf { isLoading },
-        ) {
-            if (isLoading) {
-                PlayerLoadingSpinner()
-            } else {
-                Icon(
-                    imageVector = if (showPlay) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+            PlayerDisc(
+                contentDescription = pluralStringResource(CommonR.plurals.player_controls_skipBack, skipBackSeconds, skipBackSeconds),
+                onClick = onSkipBackward,
+                size = 54.dp,
+                enabled = seekEnabled,
+            ) {
+                SeekIntervalIcon(
+                    forward = false,
+                    seconds = skipBackSeconds,
                     contentDescription = null,
-                    tint = PlayerChrome.Ink,
-                    // The play triangle's visual centre sits left of its box.
-                    modifier = Modifier
-                        .size(44.dp)
-                        .offset(x = if (showPlay) 2.dp else 0.dp),
+                    tint = PlayerChrome.Paper,
+                    modifier = Modifier.size(31.dp),
                 )
             }
-        }
-        PlayerDisc(
-            contentDescription = "Skip forward $skipForwardSeconds seconds",
-            onClick = onSkipForward,
-            size = 54.dp,
-            enabled = seekEnabled,
-        ) {
-            SeekIntervalIcon(
-                forward = true,
-                seconds = skipForwardSeconds,
-                contentDescription = null,
-                tint = PlayerChrome.Paper,
-                modifier = Modifier.size(31.dp),
-            )
+            // While loading, the spinner stands where the disc was; the slot still
+            // plays or pauses, so a stall never takes the control away.
+            PlayerDisc(
+                contentDescription = stringResource(if (showPlay) CommonR.string.player_controls_play else CommonR.string.player_controls_pause),
+                onClick = onPlayPause,
+                size = 70.dp,
+                enabled = playPauseEnabled,
+                fill = if (isLoading) Color.Transparent else PlayerChrome.Paper,
+                contentColor = PlayerChrome.Ink,
+                stroke = Color.Transparent,
+                stateDescription = stringResource(CommonR.string.common_loading).takeIf { isLoading },
+            ) {
+                if (isLoading) {
+                    PlayerLoadingSpinner()
+                } else {
+                    Icon(
+                        imageVector = if (showPlay) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = null,
+                        tint = PlayerChrome.Ink,
+                        // The play triangle's visual centre sits left of its box.
+                        modifier = Modifier
+                            .size(44.dp)
+                            .offset(x = if (showPlay) 2.dp else 0.dp),
+                    )
+                }
+            }
+            PlayerDisc(
+                contentDescription = pluralStringResource(CommonR.plurals.player_controls_skipForward, skipForwardSeconds, skipForwardSeconds),
+                onClick = onSkipForward,
+                size = 54.dp,
+                enabled = seekEnabled,
+            ) {
+                SeekIntervalIcon(
+                    forward = true,
+                    seconds = skipForwardSeconds,
+                    contentDescription = null,
+                    tint = PlayerChrome.Paper,
+                    modifier = Modifier.size(31.dp),
+                )
+            }
         }
     }
 }
@@ -539,7 +585,7 @@ private fun PlayerActionPillRow(
             ) {
                 PlayerActionPill(
                     icon = Icons.Rounded.Subtitles,
-                    label = "Audio & Subtitles",
+                    label = stringResource(CommonR.string.player_tracks_title),
                     value = tracksValue.takeIf { density == ActionPillDensity.Full },
                     compact = density == ActionPillDensity.Icons,
                     enabled = hasTracks,
@@ -549,7 +595,7 @@ private fun PlayerActionPillRow(
                 if (hasChapters) {
                     PlayerActionPill(
                         icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
-                        label = "Chapters",
+                        label = stringResource(CommonR.string.options_chapters),
                         value = chapterValue.takeIf { density == ActionPillDensity.Full },
                         compact = density == ActionPillDensity.Icons,
                         onClick = onOpenChapters,
@@ -560,7 +606,7 @@ private fun PlayerActionPillRow(
             if (hasQualityMenu) {
                 PlayerActionPill(
                     icon = Icons.Rounded.Tune,
-                    label = "Quality",
+                    label = stringResource(CommonR.string.options_quality),
                     value = qualityValue.takeIf { density != ActionPillDensity.Icons },
                     compact = density == ActionPillDensity.Icons,
                     onClick = onOpenQuality,
@@ -568,7 +614,7 @@ private fun PlayerActionPillRow(
             }
             PlayerIconDisc(
                 icon = Icons.Rounded.MoreHoriz,
-                contentDescription = "Playback settings",
+                contentDescription = stringResource(CommonR.string.player_controls_settings),
                 onClick = onOpenSettings,
                 size = 36.dp,
                 iconSize = 21.dp,
@@ -593,7 +639,7 @@ private fun TabletopUtilityRow(
     val brightnessControl: @Composable (Modifier) -> Unit = { modifier ->
         TabletopSliderControl(
             icon = Icons.Rounded.Brightness6,
-            contentDescription = "Player brightness",
+            contentDescription = stringResource(CommonR.string.player_controls_brightness),
             value = brightnessFraction,
             onValueChange = onSetBrightness,
             modifier = modifier,
@@ -635,7 +681,7 @@ private fun TabletopUtilityRow(
     ) {
         TabletopSliderControl(
             icon = Icons.AutoMirrored.Rounded.VolumeUp,
-            contentDescription = "Media volume",
+            contentDescription = stringResource(CommonR.string.player_controls_volume),
             value = volumeFraction,
             onValueChange = { fraction ->
                 volumeFraction = fraction
@@ -658,7 +704,11 @@ private fun TabletopUtilityRow(
         nextEpisode?.let { episode ->
             TabletopActionButton(
                 icon = Icons.Rounded.SkipNext,
-                label = "Next S${episode.seasonNumber}·E${episode.episodeNumber}",
+                // A date-labeled series (sports) names the game by its air date.
+                // A `%d` code read without arguments: resources would print the app's digits (D75), codes stay ASCII (D78).
+                label = EpisodeLabel.airDate(episode.episodeLabels, episode.airDate)
+                    ?.let { stringResource(CommonR.string.cast_remote_nextNamed, it.text()) }
+                    ?: stringResource(CommonR.string.player_controls_nextEpisode).format(Locale.ROOT, episode.seasonNumber, episode.episodeNumber),
                 onClick = onPlayNextEpisode,
             )
         }
@@ -731,6 +781,6 @@ private fun TabletopActionButton(
 internal fun nextTabletopPlaybackSpeed(current: Double): Double =
     listOf(1.0, 1.25, 1.5, 2.0).firstOrNull { it > current + 0.001 } ?: 1.0
 
-internal fun playbackSpeedLabel(speed: Double): String {
-    return "${formatPlaybackSpeed(speed)}× Speed"
-}
+@Composable
+internal fun playbackSpeedLabel(speed: Double): String =
+    stringResource(CommonR.string.player_controls_speedButton, formatPlaybackSpeed(speed))

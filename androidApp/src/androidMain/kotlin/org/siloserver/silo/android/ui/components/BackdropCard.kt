@@ -1,5 +1,8 @@
 package org.siloserver.silo.android.ui.components
 
+import org.siloserver.silo.common.R as CommonR
+import androidx.compose.ui.res.stringResource
+import org.siloserver.silo.common.i18n.LocaleFormat
 import org.siloserver.silo.common.ui.components.SpoilerImage
 import org.siloserver.silo.common.ui.components.DefaultArtworkKind
 import org.siloserver.silo.common.ui.components.ThumbhashImage
@@ -24,7 +27,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,6 +51,9 @@ import org.siloserver.silo.common.overlays.CardOverlays
 import org.siloserver.silo.common.overlays.LocalCardOverlayUiState
 import org.siloserver.silo.model.catalog.MediaItemUserState
 import org.siloserver.silo.overlays.OverlayData
+import org.siloserver.silo.common.ui.components.WatchProgressBar
+import org.siloserver.silo.model.catalog.EpisodeLabel
+import org.siloserver.silo.common.i18n.text
 
 /**
  * Reserved height for the text block under a backdrop card: title (bodySmall)
@@ -81,6 +86,9 @@ fun BackdropCard(
     seriesTitle: String? = null,
     seasonNumber: Int? = null,
     episodeNumber: Int? = null,
+    /** The series' `episode_labels`; "air_date" (sports) shows [airDate] in place of the numbers: "Nov 15, 2026 • Title". */
+    episodeLabels: String? = null,
+    airDate: String? = null,
     progress: Float? = null,
     remainingMinutes: Int? = null,
     onClick: () -> Unit,
@@ -91,7 +99,7 @@ fun BackdropCard(
     actions: MediaCardActions = MediaCardActions(),
     // Center overlay glyph — play for watch/listen, a book for reading.
     overlayIcon: ImageVector = Icons.Default.PlayArrow,
-    overlayContentDescription: String = "Play",
+    overlayContentDescription: String = stringResource(CommonR.string.common_play),
     /** Non-null makes the center glyph a direct action (resume playback);
      *  null keeps it decorative and the whole card opens the item page. */
     onOverlayClick: (() -> Unit)? = null,
@@ -177,18 +185,7 @@ fun BackdropCard(
                 )
             }
 
-            // Progress bar at bottom
-            if (progress != null && progress > 0f) {
-                LinearProgressIndicator(
-                    progress = { progress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .align(Alignment.BottomCenter),
-                    color = Color.White,
-                    trackColor = Color.Black.copy(alpha = 0.4f),
-                )
-            }
+            if (progress != null) WatchProgressBar(progress)
         }
 
         Spacer(modifier = Modifier.height(6.dp))
@@ -209,10 +206,8 @@ fun BackdropCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                val episodeTag = formatEpisodeTag(seasonNumber, episodeNumber)
-                val subtitle = if (episodeTag != null) "$episodeTag \u2022 $title" else title
                 Text(
-                    text = subtitle,
+                    text = episodeCaption(seasonNumber, episodeNumber, title, episodeLabels, airDate).orEmpty(),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -234,7 +229,7 @@ fun BackdropCard(
             // Remaining time
             if (remainingMinutes != null && remainingMinutes > 0) {
                 Text(
-                    text = "${remainingMinutes}m left",
+                    text = stringResource(CommonR.string.shell_card_minutesLeft, remainingMinutes),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -252,9 +247,41 @@ fun BackdropCard(
     }
 }
 
-private fun formatEpisodeTag(season: Int?, episode: Int?): String? {
-    if (season == null && episode == null) return null
-    val s = season?.let { "S${it.toString().padStart(2, '0')}" } ?: ""
-    val e = episode?.let { "E${it.toString().padStart(2, '0')}" } ?: ""
-    return "$s$e"
+/**
+ * "S01E02 \u2022 Title", an episode card's line under its series title;
+ * whichever part exists when the other is missing.
+ */
+@Composable
+internal fun episodeCaption(
+    season: Int?,
+    episode: Int?,
+    title: String?,
+    episodeLabels: String? = null,
+    airDate: String? = null,
+): String? {
+    val episodeTag = formatEpisodeTag(season, episode, episodeLabels, airDate)
+    return when {
+        episodeTag == null -> title
+        title == null -> episodeTag
+        // Isolate (FSI…PDI) the server title so a right-to-left title keeps its
+        // punctuation at its own end after the left-to-right tag. A lone title
+        // stays bare so its own script still sets the paragraph direction.
+        else -> "$episodeTag \u2022 \u2068$title\u2069"
+    }
+}
+
+/**
+ * "S01E02" (or the air date for a date-labeled series), "S01" or "E02" (each
+ * number at least two digits); null without either.
+ */
+@Composable
+private fun formatEpisodeTag(season: Int?, episode: Int?, episodeLabels: String?, airDate: String?): String? {
+    val s = season?.let { LocaleFormat.codeNumber(it, minDigits = 2) }
+    val e = episode?.let { LocaleFormat.codeNumber(it, minDigits = 2) }
+    return when {
+        season != null && episode != null -> EpisodeLabel.text(season, episode, episodeLabels, airDate).text()
+        s != null -> stringResource(CommonR.string.calendar_seasonShort, s)
+        e != null -> stringResource(CommonR.string.calendar_episodeShort, e)
+        else -> null
+    }
 }

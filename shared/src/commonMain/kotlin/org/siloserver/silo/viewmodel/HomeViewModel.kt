@@ -8,6 +8,7 @@ import org.siloserver.silo.domain.MediaActionsCoordinator
 import org.siloserver.silo.model.catalog.MediaItemUserState
 import org.siloserver.silo.model.section.ResolvedSection
 import org.siloserver.silo.model.section.SectionItem
+import org.siloserver.silo.model.section.showsWholeList
 import org.siloserver.silo.network.ApiResult
 import org.siloserver.silo.network.DefaultIdentityTransitionBarrier
 import org.siloserver.silo.network.IdentityTransitionBarrier
@@ -25,12 +26,16 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.TimeSource
+import org.siloserver.silo.common.i18n.SharedString
+import org.siloserver.silo.common.i18n.UiText
+import org.siloserver.silo.common.i18n.errorText
 
 data class HomeUiState(
     val membershipReadWitnesses: Set<org.siloserver.silo.repository.MembershipActions.Intent> = emptySet(),
@@ -49,7 +54,7 @@ data class HomeUiState(
      * finished list; only a partial publish sets it false.
      */
     val sectionsFullyResolved: Boolean = true,
-    val error: String? = null,
+    val error: UiText? = null,
 )
 
 /**
@@ -74,10 +79,9 @@ class HomeViewModel(
     private val diagnostics: HomeDiagnosticsObserver = HomeDiagnosticsObserver.None,
     private val catalogLanguage: org.siloserver.silo.domain.settings.CatalogLanguageRevision? = null,
     /**
-     * Whether Home starts on screen. Android TV keeps one Home for the whole
-     * shell, which can come back on another tab, so it starts hidden and the
-     * screens that show its rows report [onShown] and [onHidden]; the phone
-     * never reports and stays shown.
+     * Whether Home starts on screen. The apps keep Home's ViewModel while
+     * another screen covers its rows. The screens report [onShown] and
+     * [onHidden] so Home only reconciles while the viewer can see it.
      */
     startShown: Boolean = true,
 ) : ViewModel() {
@@ -91,6 +95,8 @@ class HomeViewModel(
      * player covering Home holds up to half the heap.
      */
     private var shown = startShown
+    private var hasBeenShown = false
+    private var initialLoads = 0
 
     private suspend fun mayPublish(owner: AuthScopeSnapshot, generation: Int): Boolean {
         val valid = sectionRepository.isHomeAuthorityCurrent(owner)
@@ -145,10 +151,17 @@ class HomeViewModel(
 
     /**
      * Home's rows are on screen. A refresh that waited while they were hidden
-     * runs on [runPendingRealtimeRefresh] or the next [refreshFromRealtime].
+     * runs now unless TV is still restoring focus and will explicitly drain it.
      */
-    fun onShown() {
+    fun onShown(refreshOnResume: Boolean = false, deferPendingRefresh: Boolean = false) {
+        val returning = hasBeenShown
         shown = true
+        hasBeenShown = true
+        if (refreshOnResume && (returning || !_uiState.value.isLoading)) {
+            refreshFromRealtime()
+        } else if (!deferPendingRefresh) {
+            runPendingRealtimeRefresh()
+        }
     }
 
     /**
@@ -200,7 +213,7 @@ class HomeViewModel(
      * While Home is hidden they wait for it to be shown.
      */
     fun refreshFromRealtime() {
-        if (!shown || realtimeRefreshInFlight || _uiState.value.isRefreshing) {
+        if (!shown || realtimeRefreshInFlight || initialLoads > 0 || _uiState.value.isLoading || _uiState.value.isRefreshing) {
             realtimeRefreshPending = true
             diagnostics.completed(
                 HomeLoadObservation(
@@ -221,7 +234,15 @@ class HomeViewModel(
         val run = ++realtimeRefreshRun
         realtimeRefreshJob = viewModelScope.launch {
             try {
-                fetchSections(HomeLoadTrigger.REALTIME)
+                for (attempt in 0..3) {
+                    var retry = false
+                    val generation = fetchSections(HomeLoadTrigger.REALTIME) { retry = true }
+                    if (!retry || attempt == 3) break
+                    delay(1_000L shl attempt)
+                    if (!shown || generation != fetchGeneration) break
+                    // The retry will cover any events that arrived while it waited.
+                    realtimeRefreshPending = false
+                }
             } finally {
                 if (run == realtimeRefreshRun) realtimeRefreshInFlight = false
             }
@@ -235,69 +256,76 @@ class HomeViewModel(
      * it ends, instead of a second full read beside it.
      */
     fun runPendingRealtimeRefresh() {
-        if (!realtimeRefreshPending || _uiState.value.isLoading) return
+        if (!shown || !realtimeRefreshPending || initialLoads > 0 || _uiState.value.isLoading) return
         realtimeRefreshPending = false
         refreshFromRealtime()
     }
 
     fun loadSections() {
         viewModelScope.launch {
-            // Stale-while-revalidate: serve the cached home instantly (offline-
-            // capable), then refresh from the network below.
-            // Captured BEFORE the cached read, which suspends: a refresh can
-            // start and publish fresh sections while we are in there, and
-            // overlaying the cache on top would put stale rows back on screen.
-            val bootstrapGeneration = fetchGeneration
-            val cacheStarted = TimeSource.Monotonic.markNow()
-            val owner = sectionRepository.captureHomeAuthority()
-            if (owner == null) {
-                if (fetchGeneration == bootstrapGeneration) fetchSections(HomeLoadTrigger.INITIAL)
-                runPendingRealtimeRefresh()
-                return@launch
+            initialLoads++
+            try {
+                loadInitialSections()
+            } finally {
+                initialLoads--
             }
-            if (!mayPublish(owner, bootstrapGeneration)) return@launch
-            val cached = homeCache.getCachedHomeV2(owner)
-            if (!mayPublish(owner, bootstrapGeneration)) {
-                diagnostics.completed(
-                    HomeLoadObservation(
-                        trigger = HomeLoadTrigger.INITIAL,
-                        source = HomeLoadSource.CACHE,
-                        outcome = HomeLoadOutcome.SUPERSEDED,
-                        durationMs = cacheStarted.elapsedNow().inWholeMilliseconds,
-                        sectionCount = cached?.sections?.size ?: 0,
-                        duplicateSectionKeyCount = cached?.sections?.duplicateSectionKeyCount() ?: 0,
-                        duplicateItemRowCount = cached?.sections?.duplicateItemRowCount() ?: 0,
-                    ),
-                )
-                return@launch
-            }
+            runPendingRealtimeRefresh()
+        }
+    }
+
+    private suspend fun loadInitialSections() {
+        // Stale-while-revalidate: serve the cached home instantly (offline-
+        // capable), then refresh from the network below.
+        // Captured BEFORE the cached read, which suspends: a refresh can
+        // start and publish fresh sections while we are in there, and
+        // overlaying the cache on top would put stale rows back on screen.
+        val bootstrapGeneration = fetchGeneration
+        val cacheStarted = TimeSource.Monotonic.markNow()
+        val owner = sectionRepository.captureHomeAuthority()
+        if (owner == null) {
+            if (fetchGeneration == bootstrapGeneration) fetchSections(HomeLoadTrigger.INITIAL)
+            return
+        }
+        if (!mayPublish(owner, bootstrapGeneration)) return
+        val cached = homeCache.getCachedHomeV2(owner)
+        if (!mayPublish(owner, bootstrapGeneration)) {
             diagnostics.completed(
                 HomeLoadObservation(
                     trigger = HomeLoadTrigger.INITIAL,
                     source = HomeLoadSource.CACHE,
-                    outcome = if (cached != null && cached.sections.isNotEmpty()) {
-                        HomeLoadOutcome.HIT
-                    } else {
-                        HomeLoadOutcome.MISS
-                    },
+                    outcome = HomeLoadOutcome.SUPERSEDED,
                     durationMs = cacheStarted.elapsedNow().inWholeMilliseconds,
                     sectionCount = cached?.sections?.size ?: 0,
                     duplicateSectionKeyCount = cached?.sections?.duplicateSectionKeyCount() ?: 0,
                     duplicateItemRowCount = cached?.sections?.duplicateItemRowCount() ?: 0,
                 ),
             )
-            if (cached != null && cached.sections.isNotEmpty()) {
-                val overlaid = overlayLocalState(cached.sections)
-                if (!mayPublish(owner, bootstrapGeneration)) return@launch
-                displayedOwner = owner
-                _uiState.update { it.copy(isLoading = false, sections = overlaid, error = null) }
-            } else {
-                _uiState.update { it.copy(isLoading = true, error = null) }
-            }
-            fetchSections(HomeLoadTrigger.INITIAL)
-            // A refresh that waited during the first load runs after it, not beside it.
-            runPendingRealtimeRefresh()
+            return
         }
+        diagnostics.completed(
+            HomeLoadObservation(
+                trigger = HomeLoadTrigger.INITIAL,
+                source = HomeLoadSource.CACHE,
+                outcome = if (cached != null && cached.sections.isNotEmpty()) {
+                    HomeLoadOutcome.HIT
+                } else {
+                    HomeLoadOutcome.MISS
+                },
+                durationMs = cacheStarted.elapsedNow().inWholeMilliseconds,
+                sectionCount = cached?.sections?.size ?: 0,
+                duplicateSectionKeyCount = cached?.sections?.duplicateSectionKeyCount() ?: 0,
+                duplicateItemRowCount = cached?.sections?.duplicateItemRowCount() ?: 0,
+            ),
+        )
+        if (cached != null && cached.sections.isNotEmpty()) {
+            val overlaid = overlayLocalState(cached.sections)
+            if (!mayPublish(owner, bootstrapGeneration)) return
+            displayedOwner = owner
+            _uiState.update { it.copy(isLoading = false, sections = overlaid, error = null) }
+        } else {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+        }
+        fetchSections(HomeLoadTrigger.INITIAL)
     }
 
     fun refresh() {
@@ -334,13 +362,13 @@ class HomeViewModel(
      * Runs one home fetch and returns the generation it ran as, so callers can
      * tell whether their own work is still the newest before acting on it.
      */
-    private suspend fun fetchSections(trigger: HomeLoadTrigger): Int {
+    private suspend fun fetchSections(trigger: HomeLoadTrigger, onTransientFailure: () -> Unit = {}): Int {
         val generation = ++fetchGeneration
         val owner = sectionRepository.captureHomeAuthority()
         if (generation != fetchGeneration || !currentCoroutineContext().isActive) return generation
         if (owner == null) {
             displayedOwner = null
-            _uiState.update { it.copy(sections = emptyList(), membershipReadWitnesses = emptySet(), isLoading = false, isRefreshing = false, error = "Sign in to load Home.") }
+            _uiState.update { it.copy(sections = emptyList(), membershipReadWitnesses = emptySet(), isLoading = false, isRefreshing = false, error = UiText.Key(SharedString.HomeSignedOut)) }
             return generation
         }
         if (!mayPublish(owner, generation)) return generation
@@ -417,6 +445,7 @@ class HomeViewModel(
                     outcome = if (fullyResolved) HomeLoadOutcome.SUCCESS else HomeLoadOutcome.PARTIAL,
                     sections = resolved,
                 )
+                if (hydration.hasTransientFailure) onTransientFailure()
                 _uiState.update {
                     // Only replace what's shown when the fetch fully resolved (or there
                     // was nothing yet) — a partial refresh must not clobber a good Home.
@@ -462,10 +491,11 @@ class HomeViewModel(
                         isLoading = false,
                         // Keep cached/prior sections on a failed refresh; only block
                         // with an error when there's nothing to show.
-                        error = if (hadSections) null else result.message.ifBlank { "Failed to load home sections" },
+                        error = if (hadSections) null else result.errorText(SharedString.HomeLoadFailed),
                     )
                 }
                 report(HomeLoadOutcome.API_ERROR)
+                if (result.isTransientHomeReadFailure()) onTransientFailure()
             }
             is ApiResult.NetworkError -> {
                 if (!mayPublish(owner, generation)) {
@@ -475,10 +505,11 @@ class HomeViewModel(
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        error = if (hadSections) null else "Network error. Check your connection.",
+                        error = if (hadSections) null else UiText.Key(SharedString.NetworkError),
                     )
                 }
                 report(HomeLoadOutcome.NETWORK_ERROR)
+                onTransientFailure()
             }
         }
         return generation
@@ -599,11 +630,18 @@ class HomeViewModel(
 /** Rows built from playback state. Next Up appears as its own row and merged into Continue Watching. */
 private fun ResolvedSection.isProgressRow() = sectionType in setOf("continue_watching", "in_progress", "next_up", "up_next")
 
-/** Drops [isRemoved] cards from the progress rows; a row left empty goes too. */
-private fun List<ResolvedSection>.removingFromProgressRows(isRemoved: (SectionItem) -> Boolean): List<ResolvedSection> =
+/**
+ * Drops [isRemoved] cards from the progress rows; a row left empty goes too.
+ * A row that held its whole list still does, so its count follows its cards
+ * and it gains no "Explore all" card. A row cut at its limit keeps its count:
+ * one card fewer does not make it whole.
+ */
+internal fun List<ResolvedSection>.removingFromProgressRows(isRemoved: (SectionItem) -> Boolean): List<ResolvedSection> =
     map { section ->
-        if (section.isProgressRow()) section.copy(items = section.items.filterNot(isRemoved)) else section
-    }.filter { it.items.isNotEmpty() }
+        if (!section.isProgressRow()) return@map section
+        val kept = section.items.filterNot(isRemoved)
+        section.copy(items = kept, totalCount = if (section.showsWholeList) kept.size else section.totalCount)
+    }.filter { it.hasCards }
 
 private fun List<ResolvedSection>.duplicateSectionKeyCount(): Int =
     size - distinctBy(ResolvedSection::id).size
@@ -621,7 +659,7 @@ private fun List<ResolvedSection>.mapItem(
 
 /** Watched and unwatched both reset resume progress, as the server does. */
 private fun SectionItem.withPlayed(played: Boolean): SectionItem =
-    copy(userState = (userState ?: MediaItemUserState()).copy(played = played), positionSeconds = 0.0)
+    copy(userState = (userState ?: MediaItemUserState()).withPlayed(played), positionSeconds = 0.0)
 
 private fun SectionItem.withFavorite(favorite: Boolean): SectionItem =
     copy(userState = (userState ?: MediaItemUserState()).copy(isFavorite = favorite))

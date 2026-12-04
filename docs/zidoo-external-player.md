@@ -25,18 +25,22 @@ Silo still tracks the playback:
 - **Audio and subtitles.** Your audio choice carries over. A subtitle carries
   over when it is embedded in the file; anything else is left to the Zidoo
   player's own language settings.
-- **Up Next.** When an episode plays to the end (on into its last end-credits
-  range, or to its last half minute), Silo shows the next one, from this season or the
-  next. Stopping partway never offers it, and neither does seeking into the
-  credits or a credits marker in the first half of the episode, which some
-  files use for the opening credits.
+- **Up Next.** When an episode plays past the point where Silo's own player
+  shows Up Next, Silo shows the next one, from this season or the next. That
+  point is **Settings → Playback → Show Next Up**: 30 seconds before the end
+  unless you change it, or the very end with **At end**. Stopping before it
+  never offers Up Next, and neither does seeking past it. As in Silo's own
+  player, a credits marker no longer brings Up Next forward, so if you stop
+  during long end credits, choose a longer Show Next Up (1 or 2 minutes) or
+  turn on credits skipping.
   With Settings → Playback → Auto-Play Next Episode on, it opens in the Zidoo
   player after a countdown, 10 seconds unless you change **Settings →
   External Player → Up Next Countdown** (right away, or 3 to 30 seconds).
   A ring beside the episode counts the seconds down, as in Silo's own player.
   **Play Now** starts it straight away and **Back** returns to the show. The Still Watching Prompt applies as in
   Silo's own player: after that many episodes in a row, Silo waits for Play
-  Now.
+  Now. Pausing or seeking in the Zidoo player starts the count again, as it
+  does in Silo's own player; Silo's own intro and credits skips don't.
 - **Shuffle.** Shuffle on a show, a season or a library plays each pick in
   the Zidoo player. When a pick plays to its end, Silo shows **Up Next at
   Random** with the server's next random pick, a film or an episode, and the
@@ -49,8 +53,11 @@ Silo still tracks the playback:
   Zidoo player then does what it always does, for example decoding DTS to PCM
   for a TV without DTS, as its own audio settings say.
 
-Watch Party and casting from a phone keep using Silo's built-in player. If a server administrator ends the session, Silo stops the Zidoo
-player, as it leaves its own player.
+Watch Party and casting from a phone keep using Silo's built-in player. If a
+server administrator ends the session, or the server ends one left paused
+longer than its administrator allows, Silo stops the Zidoo player and shows
+the same notice as its own player ("Playback stopped because it was paused
+for too long.").
 
 Zidoo players report a lower screen density than other Android TV boxes,
 which makes most apps look small. Silo lays itself out at the standard
@@ -206,7 +213,8 @@ New files (no clash possible):
 | --- | --- |
 | PlexToZidoo launch URI (`PlexToZidoo-*` parameters) | `android-shared/.../player/external/PlexToZidooLaunch.kt` |
 | Zidoo player HTTP API on `127.0.0.1:9529` | `android-shared/.../player/external/ZidooPlayerApi.kt` |
-| Polling, skips, end-of-playback detection | `android-shared/.../player/external/ZidooPlaybackMonitor.kt`, `ZidooSkipPlanner.kt`, `ZidooEndWatch.kt` |
+| Polling, skips, end-of-playback detection, viewer pauses and seeks | `android-shared/.../player/external/ZidooPlaybackMonitor.kt`, `ZidooSkipPlanner.kt`, `ZidooEndWatch.kt`, `ZidooViewerActivity.kt` |
+| Session start that ignores learned bandwidth limits | `android-shared/.../player/external/ZidooSessionStart.kt` |
 | Audio and subtitle index translation | `android-shared/.../player/external/ZidooTrackMapping.kt` |
 | Settings store | `android-shared/.../player/external/ExternalPlayerSettings.kt` |
 | Stream relay for the Zidoo player | `android-shared/.../player/external/ZidooStreamRelay.kt` |
@@ -227,7 +235,8 @@ Edits to Silo's own files, each marked `[zidoo-fork]` (`git grep "\[zidoo-fork\]
 | --- | --- |
 | `androidTvApp/.../tv/MainTvActivity.kt` | `attachBaseContext` applies `TvInterfaceScale.overrideConfiguration(...)` |
 | `androidTvApp/src/androidMain/AndroidManifest.xml` | `<queries>` for PlexToZidoo; the foreground service |
-| `androidTvApp/.../tv/di/AndroidTvModule.kt` | `includes(externalPlayerTvModule)`; `isCasting = ZidooHandoffCoordinator::isHandingOffNow` on the profile tracker, so Zidoo playback counts as using the profile; `bufferingQualityMode = { ZidooHandoffCoordinator.bufferingQualityModeNow() }` on the session manager, so a hand-off ignores learned bandwidth limits |
+| `androidTvApp/.../tv/di/AndroidTvModule.kt` | `includes(externalPlayerTvModule)`; `isCasting = ZidooHandoffCoordinator::isHandingOffNow` on the profile tracker, so Zidoo playback counts as using the profile |
+| `android-shared/.../common/di/PlayerInfraModule.kt` | `bufferingQualityMode = { ZidooSessionStart.bufferingQualityMode { ... } }` on the video session manager, so a hand-off's start ignores learned bandwidth limits and every other start keeps the profile's setting |
 | `androidTvApp/.../tv/ui/navigation/TvAppNavigation.kt` | `handOffToZidooIfEnabled(...)` in the `TvRoute.Player` destination, just before Silo's player is composed; its `onPlayNext` opens the next episode's or shuffle pick's `TvRoute.Player` (with the shuffle id) in place of this one |
 | `androidTvApp/.../tv/ui/screens/settings/TvSettingsScreen.kt` | `item { TvExternalPlayerSettingsGroup() }` |
 

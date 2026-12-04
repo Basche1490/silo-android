@@ -22,31 +22,41 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.siloserver.silo.common.R as CommonR
 import org.siloserver.silo.common.ui.components.rememberNoticeCountdownFill
 import org.siloserver.silo.domain.player.IntroAutoSkipController
 import org.siloserver.silo.domain.player.IntroAutoSkipState
-import org.siloserver.silo.tv.R
 import org.siloserver.silo.tv.ui.focus.rememberTvContentInitialFocus
 
 /**
- * TV variant of the phone's `IntroAutoSkipBanner` — the single intro-skip pill.
+ * TV variant of the phone's `IntroAutoSkipBanner` — a skip pill. It draws the
+ * intro pill and, with [skipLabel], the recap and credits pill.
  *
- * Two copies, one treatment: "Skip Intro" while the `ask` offer is up, and a
+ * Two copies, one treatment: [skipLabel] while the `ask` offer is up, and a
  * small "Intro skipped" caption over a "Watch Intro" button while `always`'s
  * undo is — the confirmation and the action are separate lines so neither
  * has to read as the other. The fill tracks the
- * time left and lands full exactly as the timer ends. Select, Back and D-pad
+ * time left and lands full exactly as the timer ends. The offer that returns
+ * with the controls after its timer ran out ([IntroAutoSkipState.Returned])
+ * has no fill and never takes focus; Up from the scrubber reaches it. Select, Back and D-pad
  * are handled by the player screen's root key handler, not here, because the
  * pill is not reliably in the focus tree.
  *
@@ -57,6 +67,12 @@ import org.siloserver.silo.tv.ui.focus.rememberTvContentInitialFocus
 fun TvIntroAutoSkipBanner(
     state: IntroAutoSkipState,
     onSelect: () -> Unit,
+    /**
+     * Left/Right on the focused pill: [direction] -1 is back, 1 forward; [hold]
+     * is false for a tap (skip by the seek interval) and true once the press
+     * repeats (hold to seek).
+     */
+    onSeek: (direction: Int, hold: Boolean) -> Unit,
     modifier: Modifier = Modifier,
     totalSeconds: Int = IntroAutoSkipController.DEFAULT_COUNTDOWN_SECONDS,
     /**
@@ -81,6 +97,8 @@ fun TvIntroAutoSkipBanner(
      * does not take focus out from under them.
      */
     mayTakeFocus: Boolean = true,
+    /** The `ask` action's label: "Skip Intro" unless the pill skips a recap or credits. */
+    skipLabel: String = stringResource(CommonR.string.introSkip_pill_skip),
 ) {
     // Keyed on the state kind so the per-second ticks recompose this slot rather
     // than recreating the subtree, which would restart the fill.
@@ -88,6 +106,7 @@ fun TvIntroAutoSkipBanner(
         IntroAutoSkipState.Hidden -> 0
         is IntroAutoSkipState.Asking -> 1
         is IntroAutoSkipState.Skipped -> 2
+        IntroAutoSkipState.Returned -> 3
     }
     val fill = rememberNoticeCountdownFill(state.secondsRemainingOrNull, totalSeconds, countdownRun, timerRunning)
 
@@ -109,18 +128,31 @@ fun TvIntroAutoSkipBanner(
             }
             1 -> {
                 TvIntroPromptPill(
-                    label = stringResource(R.string.intro_skip_pill_skip),
+                    label = skipLabel,
                     progress = fill.floatValue,
                     onSelect = onSelect,
+                    onSeek = onSeek,
                     autoFocus = mayTakeFocus,
+                )
+            }
+            // Its own slot: the pill captures autoFocus once, and the timed
+            // pill's focus must not carry over to the untimed one.
+            3 -> {
+                TvIntroPromptPill(
+                    label = skipLabel,
+                    progress = 0f,
+                    onSelect = onSelect,
+                    onSeek = onSeek,
+                    autoFocus = false,
                 )
             }
             else -> {
                 TvIntroPromptPill(
-                    label = stringResource(R.string.intro_skip_pill_undo),
-                    caption = stringResource(R.string.intro_skip_pill_undo_caption),
+                    label = stringResource(CommonR.string.introSkip_pill_undo),
+                    caption = stringResource(CommonR.string.introSkip_pill_undoCaption),
                     progress = fill.floatValue,
                     onSelect = onSelect,
+                    onSeek = onSeek,
                     autoFocus = mayTakeFocus,
                 )
             }
@@ -144,12 +176,16 @@ private fun TvIntroPromptPill(
     label: String,
     progress: Float,
     onSelect: () -> Unit,
+    onSeek: (direction: Int, hold: Boolean) -> Unit,
     autoFocus: Boolean,
     caption: String? = null,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     val focusRequester = remember { FocusRequester() }
+    // The direction of a Left/Right press that went down on this pill: a tap
+    // when it is released before it repeats, a hold once it does.
+    var pendingSeekDirection by remember { mutableIntStateOf(0) }
     // Captured once: a later recomposition must not re-claim focus the viewer
     // has since moved elsewhere.
     val shouldFocus = remember { autoFocus }
@@ -177,6 +213,30 @@ private fun TvIntroPromptPill(
                 .background(Color.Black.copy(alpha = 0.65f), shape)
                 .border(BorderStroke(2.dp, borderColor), shape)
                 .focusRequester(focusRequester)
+                // With the controls up, Left/Right reach the focused pill rather
+                // than the player's remote bridge. Seek as they do with the
+                // controls hidden instead of searching for focus away from the
+                // pill: a skip control must not block seeking (silo-android#926).
+                .onPreviewKeyEvent { event ->
+                    val direction = when (event.key) {
+                        Key.DirectionLeft -> -1
+                        Key.DirectionRight -> 1
+                        else -> return@onPreviewKeyEvent false
+                    }
+                    val repeatCount = event.nativeKeyEvent.repeatCount
+                    when {
+                        event.type == KeyEventType.KeyDown && repeatCount == 0 -> pendingSeekDirection = direction
+                        event.type == KeyEventType.KeyDown && repeatCount == 1 && pendingSeekDirection == direction -> {
+                            pendingSeekDirection = 0
+                            onSeek(direction, true)
+                        }
+                        event.type == KeyEventType.KeyUp && pendingSeekDirection == direction -> {
+                            pendingSeekDirection = 0
+                            onSeek(direction, false)
+                        }
+                    }
+                    true
+                }
                 .clickable(interactionSource = interactionSource, indication = null) { onSelect() },
         ) {
             // Sized to the pill via matchParentSize; plain fillMaxWidth/Height would
@@ -204,9 +264,4 @@ private fun TvIntroPromptPill(
             )
         }
     }
-}
-
-@Composable
-fun TvMarkerSkipPill(label: String, onSelect: () -> Unit) {
-    TvIntroPromptPill(label = label, progress = 0f, onSelect = onSelect, autoFocus = false)
 }

@@ -2,6 +2,7 @@ package org.siloserver.silo.tv.ui.screens.player.external
 
 import android.content.Context
 import java.io.File
+import kotlinx.coroutines.flow.first
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
@@ -11,6 +12,7 @@ import org.siloserver.silo.common.player.external.HttpZidooPlayerApi
 import org.siloserver.silo.common.player.external.ZidooHandoffLog
 import org.siloserver.silo.common.player.external.ZidooPlayerApi
 import org.siloserver.silo.common.profiles.ProfileAwayTracker
+import org.siloserver.silo.common.settings.PlayerSettingsStore
 import org.siloserver.silo.model.feature.ShuffleFeatureStore
 
 /**
@@ -52,6 +54,7 @@ val externalPlayerTvModule = module {
     single { ZidooStartParams(detector = get(), playerSettings = get()) }
     single {
         val startParams = get<ZidooStartParams>()
+        val playerSettings = get<PlayerSettingsStore>()
         ZidooHandoffCoordinator(
             appContext = androidContext(),
             starter = get(named("tvVideoPlaybackStarter")),
@@ -71,6 +74,8 @@ val externalPlayerTvModule = module {
             handoffLog = get(),
             // Shuffle picks: Up Next offers the shuffle's next random pick.
             shufflePlayback = get<ShuffleFeatureStore>()::playback,
+            // Up Next opens past Settings → Playback → Show Next Up's point, as in Silo's own player.
+            nextUpPromptSeconds = { playerSettings.nextUpPromptSecondsFlow.first() },
         )
     }
 }

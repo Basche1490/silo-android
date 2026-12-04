@@ -1,5 +1,8 @@
 package org.siloserver.silo.android.ui.components
 
+import org.siloserver.silo.viewmodel.DetailSeeds
+import org.siloserver.silo.common.R as CommonR
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -58,6 +61,7 @@ import org.siloserver.silo.common.diagnostics.DiagnosticsKeyCollection
 import org.siloserver.silo.common.diagnostics.DiagnosticsListSnapshot
 import org.siloserver.silo.common.cards.LocalEpisodeSpoilerPrefs
 import org.siloserver.silo.model.section.SectionItem
+import org.siloserver.silo.model.section.episodeCardLabel
 import org.siloserver.silo.model.settings.EpisodeSpoilerPrefs
 import org.siloserver.silo.model.settings.EpisodeSpoilers
 import org.siloserver.silo.overlays.OverlayData
@@ -118,6 +122,9 @@ fun MediaRow(
     val imageCapabilities: ImageCapabilitiesSession = koinInject()
     val heroHandoff = LocalHeroSourceHandoff.current
     val uniqueItems = remember(items) { items.distinctBy { it.contentId } }
+    // Square covers when the row is all audiobooks, as on iOS; the row keeps
+    // one card height otherwise.
+    val posterAspectRatio = remember(uniqueItems) { sharedArtworkAspectRatio(uniqueItems.map { it.type }) }
     val diagnosticsKeySnapshot = remember(items) {
         DiagnosticsListSnapshot.fromKeys(items.map { it.contentId })
     }
@@ -161,62 +168,7 @@ fun MediaRow(
     }
 
     Column(modifier = modifier) {
-        // iOS MediaRow header: optional leading icon (16pt semibold onSurface,
-        // 6pt to the title), siloHeadline (16sp) title. rowVerticalSpacing =
-        // smallPadding (8dp) below the header. A row with a full page makes
-        // the title a link to it, marked with a trailing chevron.
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                modifier = if (onExploreAllClick != null) {
-                    Modifier
-                        .clip(MaterialTheme.shapes.small)
-                        .clickable(onClickLabel = "Explore all", role = Role.Button, onClick = onExploreAllClick)
-                } else {
-                    Modifier
-                },
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (icon != null) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                // Row headings read a step larger than the 16sp headline so
-                // "Continue Watching" / "Next Up" carry the feed against
-                // 14sp card captions. 20sp at the default font scale (and it
-                // grows with larger settings as usual), but floored at 20dp
-                // so a "small" system font cannot shrink it into a caption.
-                val density = LocalDensity.current
-                val headingSize = with(density) { maxOf(20.sp.toPx(), 20.dp.toPx()).toSp() }
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.headlineSmall.copy(
-                        fontSize = headingSize,
-                        lineHeight = headingSize * 1.3f,
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                if (onExploreAllClick != null) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-            }
-        }
+        MediaRowHeader(title = title, icon = icon, onExploreAllClick = onExploreAllClick)
 
         // Horizontal rows live inside the vertically scrolling feed. iOS gets
         // this "for free": the nested horizontal/vertical UIScrollViews claim by
@@ -246,6 +198,7 @@ fun MediaRow(
         // vertical fling (the helper ORs in any deferral already in scope).
         val rowState = rememberLazyListState()
         fun openDetail(item: SectionItem) {
+            DetailSeeds.offer(item)
             // An episode opens on its series page, so hand off the series
             // backdrop its card carries. It is never a still.
             item.seriesHeroBackdrop()?.let { series ->
@@ -337,6 +290,8 @@ fun MediaRow(
                             seriesTitle = item.seriesTitle,
                             seasonNumber = item.seasonNumber,
                             episodeNumber = item.episodeNumber,
+                            episodeLabels = item.episodeLabels,
+                            airDate = item.airDate,
                             progress = rowItem.progress,
                             remainingMinutes = rowItem.remainingMinutes,
                             onClick = { openDetail(item) },
@@ -344,7 +299,7 @@ fun MediaRow(
                             overlay = rowItem.overlay,
                             actions = cardActions(item),
                             overlayIcon = if (rowItem.isBook) Icons.AutoMirrored.Filled.MenuBook else Icons.Default.PlayArrow,
-                            overlayContentDescription = if (rowItem.isBook) "Read" else "Play",
+                            overlayContentDescription = stringResource(if (rowItem.isBook) CommonR.string.shell_card_read else CommonR.string.common_play),
                             onOverlayClick = if (!rowItem.isBook && onItemPlay != null) {
                                 { onItemPlay(item) }
                             } else {
@@ -354,8 +309,12 @@ fun MediaRow(
                         )
                     }
                     CardStyle.Poster -> {
+                        val episodeLabel = item.episodeCardLabel()
                         MediaCard(
-                            title = item.title,
+                            title = episodeLabel?.seriesTitle ?: item.title,
+                            subtitle = episodeLabel?.let { episodeCaption(item.seasonNumber, item.episodeNumber, it.episodeTitle, item.episodeLabels, item.airDate) },
+                            // An episode caption stays on one line, so a long title cannot make its card taller than the row.
+                            subtitleMaxLines = 1,
                             hideArtwork = item.type.equals("episode", ignoreCase = true) && spoilerPrefs.hidesImage(EpisodeSpoilers.isUnwatched(item), item.posterIsEpisodeStill),
                             posterUrl = item.posterUrl,
                             posterThumbhash = item.posterThumbhash,
@@ -367,7 +326,9 @@ fun MediaRow(
                             overlay = rowItem.overlay,
                             actions = cardActions(item),
                             modifier = Modifier.animateItem(),
+                            artworkAspectRatio = posterAspectRatio,
                             sharedContentId = item.contentId,
+                            widthIsExact = true,
                         )
                     }
                 }
@@ -376,12 +337,81 @@ fun MediaRow(
             if (onExploreAllClick != null) {
                 item(key = EXPLORE_ALL_KEY, contentType = "explore-all:${cardStyle.name}") {
                     CompositionLocalProvider(LocalViewConfiguration provides baseViewConfiguration) {
-                        ExploreAllCard(cardStyle = cardStyle, onClick = onExploreAllClick)
+                        ExploreAllCard(cardStyle = cardStyle, onClick = onExploreAllClick, posterAspectRatio = posterAspectRatio)
                     }
                 }
             }
         }
         }
+        }
+    }
+}
+
+/**
+ * A row's heading: optional leading [icon] and the title. With
+ * [onExploreAllClick] the title opens the row's full page and carries a
+ * chevron. Shared by [MediaRow] and the row of collections.
+ */
+@Composable
+internal fun MediaRowHeader(
+    title: String,
+    icon: ImageVector? = null,
+    onExploreAllClick: (() -> Unit)? = null,
+) {
+    // iOS MediaRow header: optional leading icon (16pt semibold onSurface,
+    // 6pt to the title), siloHeadline (16sp) title. rowVerticalSpacing =
+    // smallPadding (8dp) below the header. A row with a full page makes
+    // the title a link to it, marked with a trailing chevron.
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = if (onExploreAllClick != null) {
+                Modifier
+                    .clip(MaterialTheme.shapes.small)
+                    .clickable(onClickLabel = stringResource(CommonR.string.rows_exploreAll), role = Role.Button, onClick = onExploreAllClick)
+            } else {
+                Modifier
+            },
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            // Row headings read a step larger than the 16sp headline so
+            // "Continue Watching" / "Next Up" carry the feed against
+            // 14sp card captions. 20sp at the default font scale (and it
+            // grows with larger settings as usual), but floored at 20dp
+            // so a "small" system font cannot shrink it into a caption.
+            val density = LocalDensity.current
+            val headingSize = with(density) { maxOf(20.sp.toPx(), 20.dp.toPx()).toSp() }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontSize = headingSize,
+                    lineHeight = headingSize * 1.3f,
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (onExploreAllClick != null) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                    modifier = Modifier.size(24.dp),
+                )
+            }
         }
     }
 }
@@ -395,10 +425,16 @@ private const val EXPLORE_ALL_KEY = "\u0000explore-all"
  * a movie page's box set row.
  */
 @Composable
-internal fun ExploreAllCard(cardStyle: CardStyle, onClick: () -> Unit, width: Dp? = null) {
+internal fun ExploreAllCard(
+    cardStyle: CardStyle,
+    onClick: () -> Unit,
+    width: Dp? = null,
+    /** The row's poster shape: square in an audiobook row. */
+    posterAspectRatio: Float = PosterArtworkAspectRatio,
+) {
     val scale = LocalCardPresentation.current.posterSize.posterScale
     val (defaultWidth, aspectRatio, shape) = when (cardStyle) {
-        CardStyle.Poster -> Triple(120.dp * scale, 2f / 3.3f, MaterialTheme.shapes.small)
+        CardStyle.Poster -> Triple(120.dp * scale, posterAspectRatio, MaterialTheme.shapes.small)
         CardStyle.Backdrop -> Triple(280.dp * scale, 16f / 9f, RoundedCornerShape(10.dp))
     }
     Box(
@@ -430,7 +466,7 @@ internal fun ExploreAllCard(cardStyle: CardStyle, onClick: () -> Unit, width: Dp
                 )
             }
             Text(
-                text = "Explore all",
+                text = stringResource(CommonR.string.rows_exploreAll),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
@@ -446,7 +482,7 @@ internal fun ExploreAllCard(cardStyle: CardStyle, onClick: () -> Unit, width: Dp
  * the row's scroll; the cards re-provide the base configuration so their tap
  * radius stays tight (see the provider setup in [MediaRow]).
  */
-private class HorizontalBiasViewConfiguration(
+internal class HorizontalBiasViewConfiguration(
     private val base: ViewConfiguration,
 ) : ViewConfiguration by base {
     // Bumped 1.75 -> 2.25 (Jim QA 2026-07-09: rows still too grabby on Pixel,

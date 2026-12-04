@@ -1,5 +1,6 @@
 package org.siloserver.silo.common.player.video
 
+import androidx.annotation.StringRes
 import org.siloserver.silo.model.catalog.MarkerSegment
 import org.siloserver.silo.model.catalog.TimeRange
 import org.siloserver.silo.model.catalog.VersionChapter
@@ -26,6 +27,11 @@ sealed interface VideoPlayerUiState {
         val diagnosticsCode: PlaybackDiagnosticsCode? = null,
         /** The server's terminal refusal reason, when there was one. */
         val terminalReason: String? = null,
+        /**
+         * When set, show this catalog string instead of [message], which keeps
+         * the English (or server) text for logs and diagnostics.
+         */
+        @StringRes val messageRes: Int? = null,
     ) : VideoPlayerUiState {
         override val hasPlayableMedia: Boolean = false
     }
@@ -88,6 +94,10 @@ sealed interface VideoPlayerUiState {
         val seriesId: String? = null,
         val seasonNumber: Int? = null,
         val episodeNumber: Int? = null,
+        /** The series' `episode_labels` from /watch; "air_date" (sports) labels the episode by [airDate]. */
+        val episodeLabels: String? = null,
+        /** The episode's air date from /watch, YYYY-MM-DD. */
+        val airDate: String? = null,
         /** Target-catalog decision for the one-shot episode-selection handoff. */
         val resolvedEpisodeSelection: ResolvedEpisodeSelection? = null,
         val seriesTitle: String? = null,

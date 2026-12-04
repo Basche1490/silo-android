@@ -14,6 +14,7 @@ import org.siloserver.silo.model.catalog.AudiobookGroup
 import org.siloserver.silo.model.catalog.BrowseItem
 import org.siloserver.silo.model.catalog.CatalogBoxSet
 import org.siloserver.silo.model.catalog.CatalogBoxSetDetail
+import org.siloserver.silo.model.catalog.ItemCollections
 import org.siloserver.silo.model.catalog.ItemDetail
 import org.siloserver.silo.model.catalog.Season
 import org.siloserver.silo.model.catalog.SeasonsResponse
@@ -33,8 +34,23 @@ class CatalogV2Api(
         continuation: CatalogContinuationV2? = null,
         imageSize: String? = null,
         widths: ArtworkWidths? = null,
+        /**
+         * Zero-based list position to read from instead of the first title.
+         * Never sent with [continuation]: the cursor already carries its
+         * position, and resending the seek would read the same page again.
+         */
+        seek: Int? = null,
+        /**
+         * A first page's `window_cursor`, sent with a nonzero [seek] so the
+         * server reuses the ordering boundaries it recorded for the list
+         * instead of scanning its sorted prefix on every seek.
+         */
+        windowCursor: String? = null,
     ): ApiResult<CatalogPageV2<BrowseItem>> {
         if (query.limit !in 1..100) return invalid("Page size must be between 1 and 100.")
+        if (seek != null && (seek < 0 || continuation != null)) return invalid("A seek starts a listing; it never continues one.")
+        val seekParam = seek?.takeIf { it > 0 }
+        val window = windowCursor?.takeIf { seekParam != null }
         val usePost = query.groups.isNotEmpty()
         // A listing keeps the widths it started with: the server binds its cursors to them.
         val artwork = if (continuation != null) continuation.widths else widths
@@ -49,6 +65,8 @@ class CatalogV2Api(
                 contentType(ContentType.Application.Json)
                 val body = SiloJson.encodeToJsonElement(CatalogQueryV2.serializer(), query).jsonObject.toMutableMap()
                 continuation?.let { body["cursor"] = JsonPrimitive(it.cursor) }
+                seekParam?.let { body["seek"] = JsonPrimitive(it) }
+                window?.let { body["cursor"] = JsonPrimitive(it) }
                 setBody(JsonObject(body))
             } else client.get("/api/v2/catalog") {
                 scope?.let { authScope(it) }
@@ -70,6 +88,8 @@ class CatalogV2Api(
                 artworkWidths(artwork, scope)
                 query.sort?.let { parameter("sort", if (query.order == "desc") "-$it" else it) }
                 continuation?.let { parameter("cursor", it.cursor) }
+                seekParam?.let { parameter("seek", it) }
+                window?.let { parameter("cursor", it) }
             }
         }) { it }
         return when (result) {
@@ -86,6 +106,23 @@ class CatalogV2Api(
             is ApiResult.Error -> result.restartMessage()
             is ApiResult.NetworkError -> result
         }
+    }
+
+    /**
+     * Where each letter starts in the title-ordered list [browse] pages for
+     * the same scope and rules, or null from a server that has no letter
+     * index (it answers the route with 404 or 405, or 501 when its store
+     * cannot count by letter).
+     */
+    suspend fun letters(query: CatalogLettersQueryV2): ApiResult<CatalogLettersV2?> {
+        val result = read<CatalogLettersV2, CatalogLettersV2>({ scope ->
+            client.post("/api/v2/catalog/letters") {
+                scope?.let { authScope(it) }
+                contentType(ContentType.Application.Json)
+                setBody(SiloJson.encodeToJsonElement(CatalogLettersQueryV2.serializer(), query))
+            }
+        }) { it }
+        return if (result is ApiResult.Error && result.code in LETTERS_UNSUPPORTED_STATUSES) ApiResult.Success(null) else result
     }
 
     suspend fun audiobookGroups(
@@ -210,6 +247,20 @@ class CatalogV2Api(
             }
         }) { it.boxSet?.toDomain() }
 
+    /**
+     * The collections holding a movie or series, and, when only one does, some
+     * of its other titles (`listCatalogItemCollections`). Only a server whose
+     * search capabilities advertise `item_collections` has this read.
+     */
+    suspend fun itemCollections(id: String, libraryId: Int? = null, widths: ArtworkWidths? = null): ApiResult<ItemCollections> =
+        read<JsonObject, ItemCollections>({ scope ->
+            client.get("/api/v2/catalog/items/${id.encodeURLPathPart()}/collections") {
+                scope?.let { authScope(it) }
+                libraryId?.let { parameter("library_id", it) }
+                artworkWidths(widths, scope)
+            }
+        }) { decodeItemCollectionsV2(it) }
+
     /** Box sets whose name, or two or more of whose movies' titles, match [query]; best match first. */
     suspend fun searchBoxSets(query: String, limit: Int = 5): ApiResult<List<CatalogBoxSet>> {
         val q = query.trim()
@@ -257,6 +308,10 @@ class CatalogV2Api(
         val cursor = page.nextCursor
         if (cursor.isNullOrBlank() || cursor in previous?.seen.orEmpty()) return invalid("The server returned invalid pagination. Reload from the first page.")
         return ApiResult.Success(CatalogContinuationV2(key, cursor, scope, previous?.seen.orEmpty() + cursor, widths))
+    }
+
+    private companion object {
+        val LETTERS_UNSUPPORTED_STATUSES = setOf(404, 405, 501)
     }
 
     private fun invalid(message: String) = ApiResult.Error(0, "invalid_cursor", message)

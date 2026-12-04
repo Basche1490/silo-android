@@ -46,6 +46,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.siloserver.silo.common.settings.SettingsSaveError
 
 /**
  * ViewModel for the TV settings screen. Server-managed device settings
@@ -167,7 +168,7 @@ class TvSettingsViewModel(
         val passOutThreshold: Int = 3,
         // Seconds before the end of an episode to surface the Up-Next prompt
         // (0 = at the very end). Mirrors tvOS `nextUpPromptSeconds`.
-        val nextUpPromptSeconds: Int = 10,
+        val nextUpPromptSeconds: Int = 30,
         /**
          * Keys this device holds its own value for. A profile-layered control
          * whose key is absent shows "Use profile setting" as its choice.
@@ -189,7 +190,7 @@ class TvSettingsViewModel(
         // from EpisodeSpoilerStore. The group is hidden unless supported.
         val episodeSpoilers: EpisodeSpoilerState = EpisodeSpoilerState(),
         /** Why the last spoiler switch change wasn't saved. */
-        val episodeSpoilerSaveError: String? = null,
+        val episodeSpoilerSaveError: SettingsSaveError? = null,
         val navAction: NavAction? = null,
     )
 

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import android.widget.Toast
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -34,6 +35,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import org.siloserver.silo.common.i18n.text
+import org.siloserver.silo.common.player.PlaybackServerEnd
 import org.siloserver.silo.common.player.PlaybackSessionLifecycle
 import org.siloserver.silo.common.player.PlaybackSessionManager
 import org.siloserver.silo.common.player.StartParams
@@ -46,16 +49,18 @@ import org.siloserver.silo.common.player.external.ZidooHandoffLog
 import org.siloserver.silo.common.player.external.ZidooMonitorOutcome
 import org.siloserver.silo.common.player.external.ZidooPlaybackMonitor
 import org.siloserver.silo.common.player.external.ZidooPlayerApi
+import org.siloserver.silo.common.player.external.ZidooSessionStart
 import org.siloserver.silo.common.player.external.ZidooSkipPlanner
 import org.siloserver.silo.common.player.external.ZidooStreamRelay
 import org.siloserver.silo.common.player.external.ZidooTrackMapping
+import org.siloserver.silo.common.player.external.ZidooViewerActivity
 import org.siloserver.silo.common.player.external.settledPositionMs
 import org.siloserver.silo.common.player.video.VideoPlaybackStartRequest
 import org.siloserver.silo.common.player.video.VideoPlaybackStartResult
 import org.siloserver.silo.common.player.video.VideoPlaybackStarter
-import org.siloserver.silo.domain.player.BufferingQualityMode
 import org.siloserver.silo.domain.player.MarkerKind
 import org.siloserver.silo.domain.player.MarkerTimeline
+import org.siloserver.silo.model.catalog.EpisodeLabel
 import org.siloserver.silo.model.catalog.TimeRange
 import org.siloserver.silo.network.httpOrigin
 import org.siloserver.silo.network.localroute.LocalRouteHeaders
@@ -87,8 +92,14 @@ sealed interface ZidooHandoffState {
     /**
      * [upNext] is what to offer next, when the title played to its end and has
      * one: the next episode, or a shuffle's next random pick.
+     * [viewerActive] is true when the viewer paused or seeked during it, which
+     * resets the "Still watching?" count, as in Silo's own player.
      */
-    data class Finished(override val runId: Long, val upNext: UpNextEpisode? = null) : ZidooHandoffState
+    data class Finished(
+        override val runId: Long,
+        val upNext: UpNextEpisode? = null,
+        val viewerActive: Boolean = false,
+    ) : ZidooHandoffState
 
     /** What plays after the title that just finished, as Silo's own Up Next names it. */
     data class UpNextEpisode(
@@ -188,6 +199,8 @@ class ZidooHandoffCoordinator(
     private val handoffLog: ZidooHandoffLog,
     /** The running shuffle [shuffleId], for a title that is one of its picks. */
     private val shufflePlayback: (shuffleId: String) -> ShufflePlayback,
+    /** Settings → Playback → Show Next Up: seconds before the end, 0 for "At end". */
+    private val nextUpPromptSeconds: suspend () -> Int,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -204,10 +217,6 @@ class ZidooHandoffCoordinator(
     /** The Zidoo player's paused flag from the latest sample of the current run. */
     @Volatile
     private var zidooPaused = false
-
-    /** True while a run is asking the server for its playback session; see bufferingQualityModeNow. */
-    @Volatile
-    private var startingSession = false
 
     /** The run whose screen went behind PlexToZidoo or the Zidoo player. */
     @Volatile
@@ -415,11 +424,10 @@ class ZidooHandoffCoordinator(
             // Checked first, so a box without PlexToZidoo never opens a server session.
             if (!isPlexToZidooInstalled(appContext)) return fail(runId, NOT_INSTALLED_MESSAGE, canPlayInSilo = true)
 
-            startingSession = true
-            val started = try {
+            // learned_limit: ignore, so a limit learned from Silo's own player
+            // never turns the hand-off into a transcode.
+            val started = ZidooSessionStart.ignoringLearnedLimits {
                 starter.start(withZidooCapabilities(request))
-            } finally {
-                startingSession = false
             }
             val ready = when (val result = started) {
                 is VideoPlaybackStartResult.Ready -> result
@@ -530,8 +538,18 @@ class ZidooHandoffCoordinator(
                 recap = ready.recap,
                 preview = ready.preview,
             )
+            // Whether the viewer paused or seeked, which resets the "Still
+            // watching?" count as in Silo's own player. The monitor's own seeks
+            // (skips and the move to the resume point) are announced to it.
+            val viewerActivity = ZidooViewerActivity()
+            val monitoredZidoo = object : ZidooPlayerApi by zidoo {
+                override suspend fun seekTo(positionMs: Long): Boolean {
+                    viewerActivity.onOwnSeek()
+                    return zidoo.seekTo(positionMs)
+                }
+            }
             val monitor = ZidooPlaybackMonitor(
-                api = zidoo,
+                api = monitoredZidoo,
                 startPositionMs = startPositionMs,
                 startupTimeoutMs = PLAYER_START_TIMEOUT_MS,
                 planner = ZidooSkipPlanner(
@@ -540,19 +558,26 @@ class ZidooHandoffCoordinator(
                     settings = settings.skipSettings(),
                 ),
             )
-            // Whether the episode plays to its end, for Up Next: past the last credits range, as in Silo.
-            val endWatch = ZidooEndWatch(creditsStartSeconds = markers.upNextCreditsStart())
+            // Whether the episode plays to its end, for Up Next: past Show Next
+            // Up's point before the end of the file, as in Silo.
+            val endWatch = ZidooEndWatch(nextUpPromptSeconds = readNextUpPromptSeconds())
             val outcome = coroutineScope {
                 // As in Silo's own player: when the server ends the session for
-                // good (an administrator stopped it), playback ends too.
+                // good (an administrator stopped it, or it stayed paused past the
+                // server's limit), playback ends too, and Silo says why.
                 val endedByServer = launch {
                     // The lifecycle repeats the notice on each progress tick, so
                     // a stop that fails is tried again on the next one.
-                    sessionLifecycle.sessionEndedEvents.first { ended ->
-                        ended == id && zidoo.stop()
+                    val ended = sessionLifecycle.sessionEndedEvents.first { ended ->
+                        ended.sessionId == id && zidoo.stop()
                     }
-                    Log.i(TAG, "The server ended this playback session; stopped the Zidoo player")
-                    handoffLog.add("The server ended the session; stopped the Zidoo player")
+                    val why = when (ended.end) {
+                        PlaybackServerEnd.PAUSED_TIMEOUT -> "it stayed paused too long"
+                        PlaybackServerEnd.ADMIN -> "an administrator stopped it"
+                    }
+                    Log.i(TAG, "The server ended this playback session ($why); stopped the Zidoo player")
+                    handoffLog.add("The server ended the session: $why. Stopped the Zidoo player")
+                    Toast.makeText(appContext, ended.end.exitNotice.text(appContext), Toast.LENGTH_LONG).show()
                 }
                 // Silo back in front before any video loaded means the Zidoo
                 // player has closed. Allow a moment in case it is still coming.
@@ -575,6 +600,7 @@ class ZidooHandoffCoordinator(
                         },
                         onSample = { sample ->
                             endWatch.onSample(sample.positionMs, sample.durationMs)
+                            viewerActivity.onSample(sample.positionMs, sample.paused)
                             if (sample.paused != zidooPaused) {
                                 zidooPaused = sample.paused
                                 onPlaybackActivityChanged()
@@ -637,7 +663,8 @@ class ZidooHandoffCoordinator(
                     if (shuffle != null && upNext != null) {
                         finishedShuffle = FinishedShuffle(runId, shuffle, request.contentId)
                     }
-                    setState(runId, ZidooHandoffState.Finished(runId, upNext))
+                    if (viewerActivity.seen) handoffLog.add("Viewer paused or seeked: \"Still watching?\" count reset")
+                    setState(runId, ZidooHandoffState.Finished(runId, upNext, viewerActive = viewerActivity.seen))
                 }
             }
         } catch (e: CancellationException) {
@@ -755,7 +782,9 @@ class ZidooHandoffCoordinator(
             val name = next.title?.takeIf { it.isNotBlank() }
             ZidooHandoffState.UpNextEpisode(
                 contentId = next.contentId,
-                label = "S%02dE%02d".format(next.seasonNumber, next.episodeNumber) + (name?.let { " · $it" } ?: ""),
+                // S01E02, or the air date for a series labelled by air date (sports), as in Silo.
+                label = EpisodeLabel.englishText(next.seasonNumber, next.episodeNumber, ready.episodeLabels, next.airDate) +
+                    (name?.let { " · $it" } ?: ""),
             )
         } catch (e: CancellationException) {
             throw e
@@ -815,11 +844,22 @@ class ZidooHandoffCoordinator(
         val season = ready.seasonNumber
         val episode = ready.episodeNumber
         return if (series != null && season != null && episode != null) {
-            "%s S%02dE%02d · %s".format(series, season, episode, ready.title)
+            "%s %s · %s".format(series, EpisodeLabel.englishText(season, episode, ready.episodeLabels, ready.airDate), ready.title)
         } else {
             ready.title
         }
     }
+
+    /** Settings → Playback → Show Next Up, or its default when the setting can't be read promptly. */
+    private suspend fun readNextUpPromptSeconds(): Int =
+        try {
+            withTimeoutOrNull(SETTING_READ_WAIT_MS) { nextUpPromptSeconds() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read Show Next Up; using its default", e)
+            null
+        } ?: ZidooEndWatch.DEFAULT_NEXT_UP_PROMPT_SECONDS
 
     private fun TimeRange.toSkipRange() = SkipRange(startSeconds = start, endSeconds = end)
 
@@ -828,7 +868,7 @@ class ZidooHandoffCoordinator(
         val label = if (isEpisode) {
             listOfNotNull(
                 seriesTitle?.takeIf { it.isNotBlank() },
-                "S%02dE%02d".format(seasonNumber, episodeNumber),
+                EpisodeLabel.englishText(seasonNumber, episodeNumber, episodeLabels, airDate),
                 title.takeIf { it.isNotBlank() },
             ).joinToString(" · ")
         } else {
@@ -850,17 +890,6 @@ class ZidooHandoffCoordinator(
          * when no coordinator has been created, since then nothing is playing.
          */
         fun isHandingOffNow(): Boolean = current?.isHandingOff() == true
-
-        /**
-         * The buffering-quality mode Silo's session manager plans a start
-         * with. While a hand-off asks for its session it is NEVER, so the
-         * request carries `learned_limit: ignore`: a bandwidth limit the
-         * server learned from Silo's own player buffering on this box would
-         * otherwise plan a transcode, which the Zidoo player cannot be given.
-         * Every other start keeps the default, as in upstream Silo's TV app.
-         */
-        fun bufferingQualityModeNow(): BufferingQualityMode =
-            if (current?.startingSession == true) BufferingQualityMode.NEVER else BufferingQualityMode.Default
 
         /** The intent that opens PlexToZidoo for [request]; null when it has neither a path nor a stream. */
         private fun plexToZidooIntent(request: PlexToZidooLaunch.Request): Intent? {
@@ -904,6 +933,9 @@ class ZidooHandoffCoordinator(
 
         /** How long the end of a run waits for an Up Next lookup still in flight. */
         private const val UP_NEXT_LOOKUP_WAIT_MS = 5_000L
+
+        /** How long a hand-off waits to read Show Next Up before using its default. */
+        private const val SETTING_READ_WAIT_MS = 2_000L
 
         // Silo's own player's wording (TvPlayerViewModel).
         private const val SHUFFLE_CONTINUE_FAILED = "Couldn't continue the shuffle."

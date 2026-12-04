@@ -1,5 +1,6 @@
 package org.siloserver.silo.tv.ui.screens.player
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -14,7 +15,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import androidx.annotation.StringRes
+import org.siloserver.silo.common.R as CommonR
 import org.siloserver.silo.common.player.PlaybackQualityPair
+import org.siloserver.silo.common.player.PlaybackServerEnd
+import org.siloserver.silo.common.player.playbackServerEnd
 import org.siloserver.silo.common.player.PlaybackSessionManager
 import org.siloserver.silo.common.player.PlaybackSessionLifecycle
 import org.siloserver.silo.common.player.PlaybackTrackSelectionWriteCoordinator
@@ -39,8 +44,10 @@ import org.siloserver.silo.model.playback.SubtitleTransitionEvent
 import org.siloserver.silo.model.playback.SubtitleTransitionState
 import org.siloserver.silo.model.playback.UpdateAudioPreference
 import org.siloserver.silo.model.playback.UpdateQualityPreference
+import org.siloserver.silo.model.playback.deliveredAs
 import org.siloserver.silo.model.playback.isLocalDownloadedSubtitle
 import org.siloserver.silo.model.playback.isServerPick
+import org.siloserver.silo.model.playback.playsAs
 import org.siloserver.silo.model.playback.rebaseDownloadedSubtitleUrl
 import org.siloserver.silo.model.playback.reduceSubtitleTransition
 import org.siloserver.silo.model.playback.resolvedSelectedSubtitleIndex
@@ -121,7 +128,7 @@ internal fun TvSubtitleStageRequest.toManagerStageInput(): ApiResult<TvSubtitleM
         return ApiResult.Error(
             code = 409,
             error = "stale_output_route_context",
-            message = "The playback context does not match the requested output route.",
+            message = TvSubtitleFailure.StaleOutputContext.english,
         )
     }
     return ApiResult.Success(
@@ -418,6 +425,7 @@ internal class TvSubtitleTransactionAdapter(
     private var adoptionGeneration = 0L
     private var committedOutputRouteGeneration = 0L
     private var desiredOutputRouteGeneration = 0L
+    private var syncedUnchangedOutputRouteGeneration: Long? = null
     private var subtitleRefreshNonce = 0L
     private var compensatingGeneration: Long? = null
     private var publicationSettlement: PublicationSettlement? = null
@@ -566,6 +574,7 @@ internal class TvSubtitleTransactionAdapter(
         this.context = context
         committedOutputRouteGeneration = context.outputRouteGeneration
         desiredOutputRouteGeneration = context.outputRouteGeneration
+        syncedUnchangedOutputRouteGeneration = null
         subtitleRefreshNonce = 0L
         invalidateLocalMount()
         pendingFreshRestore = null
@@ -593,6 +602,7 @@ internal class TvSubtitleTransactionAdapter(
         adoptionGeneration += 1
         refreshGeneration += 1
         subtitleIntentGeneration += 1
+        syncedUnchangedOutputRouteGeneration = null
         invalidateLocalMount()
         pendingFreshRestore = null
         context = current.copy(
@@ -683,6 +693,22 @@ internal class TvSubtitleTransactionAdapter(
     }
 
     fun select(identity: SubtitleIdentity) {
+        // The sidecar row whose burn-in already plays: a replan would only
+        // restart the transcode for the same answer. It is still the viewer's
+        // pick, so it settles a stale failure, outranks a pending refresh and
+        // is saved like any explicit commit.
+        if (identity != transition.committed.identity &&
+            identity.playsAs(transition.committed.identity) &&
+            !hasActiveTransaction
+        ) {
+            SubDiag.log("ADAPTER select NOOP $identity plays as ${transition.committed.identity}")
+            refreshGeneration += 1
+            subtitleIntentGeneration += 1
+            failureMessage = null
+            context?.let { persist(transition.committed, it) }
+            publish()
+            return
+        }
         SubDiag.log("ADAPTER select $identity")
         mutate(SelectSubtitle(identity), explicit = true)
     }
@@ -703,7 +729,7 @@ internal class TvSubtitleTransactionAdapter(
      * re-selecting what is already on would arm a pointless remount.
      */
     fun selectAuto(identity: SubtitleIdentity) {
-        if (identity == transition.committed.identity && !hasActiveTransaction) {
+        if (identity.playsAs(transition.committed.identity) && !hasActiveTransaction) {
             SubDiag.log("ADAPTER selectAuto NOOP $identity")
             return
         }
@@ -721,8 +747,10 @@ internal class TvSubtitleTransactionAdapter(
     ) {
         val current = context ?: return
         val priorState = transition
-        if (identity == transition.committed.identity) {
-            if (identity is SubtitleIdentity.ServerBurnIn) {
+        // playsAs: a saved burn-in restores to its sidecar row, which the
+        // server may be burning in again. Nothing is mounted for a burn-in.
+        if (identity.playsAs(transition.committed.identity)) {
+            if (transition.committed.identity is SubtitleIdentity.ServerBurnIn) {
                 if (migrationRequired) persist(transition.committed, current)
             } else {
                 // mutate() refuses to touch local state while a publication is
@@ -803,8 +831,37 @@ internal class TvSubtitleTransactionAdapter(
         onBufferingQualityReplanFailed()
     }
 
+    val hasPendingOutputRouteChange: Boolean
+        get() = desiredOutputRouteGeneration != committedOutputRouteGeneration
+
+    fun syncUnchangedOutputRouteGeneration(generation: Long) {
+        if (desiredOutputRouteGeneration != committedOutputRouteGeneration) return
+        if (context != null && context?.outputRouteGeneration != generation) return
+        if (committedOutputRouteGeneration == generation) return
+        committedOutputRouteGeneration = generation
+        desiredOutputRouteGeneration = generation
+        syncedUnchangedOutputRouteGeneration = generation
+        pendingLocalSelection = pendingLocalSelection?.let { pending ->
+            pending.copy(rollbackOutputRouteGeneration = generation)
+        }
+        publish()
+    }
+
+    private fun settledCommittedOutputRouteGeneration(playbackGeneration: Long): Long {
+        val synced = syncedUnchangedOutputRouteGeneration ?: return playbackGeneration
+        return if (
+            desiredOutputRouteGeneration == synced &&
+            context?.outputRouteGeneration == synced
+        ) {
+            synced
+        } else {
+            playbackGeneration
+        }
+    }
+
     fun updateOutputRouteGeneration(generation: Long) {
         if (generation == desiredOutputRouteGeneration) return
+        syncedUnchangedOutputRouteGeneration = null
         desiredOutputRouteGeneration = generation
         val identity = snapshot.pendingIdentity ?: transition.committed.identity
         mutate(SelectSubtitle(identity), explicit = true)
@@ -871,6 +928,7 @@ internal class TvSubtitleTransactionAdapter(
         contentGeneration += 1
         refreshGeneration += 1
         subtitleIntentGeneration += 1
+        syncedUnchangedOutputRouteGeneration = null
         desiredOutputRouteGeneration = committedOutputRouteGeneration
         invalidateLocalMount()
         pendingFreshRestore = null
@@ -1387,7 +1445,7 @@ internal class TvSubtitleTransactionAdapter(
             is ApiResult.Error -> fail(requested.generation, staged.message)
             is ApiResult.NetworkError -> fail(
                 requested.generation,
-                staged.exception.message ?: "Subtitle selection failed.",
+                staged.exception.message ?: TvSubtitleFailure.SelectionFailed.english,
             )
         }
     }
@@ -1465,7 +1523,7 @@ internal class TvSubtitleTransactionAdapter(
                     settlement.phase = PublicationSettlementPhase.RollingBack
                     val rolledBack = abandonCommittedPlayback(committed.data)
                     if (!rolledBack) {
-                        failureMessage = "Playback publication could not be rolled back."
+                        failureMessage = TvSubtitleFailure.RollbackFailed.english
                         publish()
                         finishSettlement(settlement, false)
                         return
@@ -1541,7 +1599,7 @@ internal class TvSubtitleTransactionAdapter(
                         }
                     }
                     is AdoptionOutcome.Failed -> {
-                        val message = "Subtitle playback adoption failed."
+                        val message = TvSubtitleFailure.AdoptionFailed.english
                         if (rollbackCommittedPlayback(playback, restoreUi = false)) {
                             commitInFlight = false
                             finishFailedCommit(requested.generation, message)
@@ -1579,7 +1637,7 @@ internal class TvSubtitleTransactionAdapter(
                 if (finishAwaitingCommitWithoutPublication()) return
                 finishFailedCommit(
                     generation = requested.generation,
-                    message = committed.exception.message ?: "Subtitle selection failed.",
+                    message = committed.exception.message ?: TvSubtitleFailure.SelectionFailed.english,
                 )
             }
         }
@@ -1607,7 +1665,7 @@ internal class TvSubtitleTransactionAdapter(
                 settlement.phase = PublicationSettlementPhase.RollingBack
                 finishSettlement(settlement, false)
             }
-        failureMessage = "Playback publication could not be rolled back."
+        failureMessage = TvSubtitleFailure.RollbackFailed.english
         publish()
     }
 
@@ -1641,7 +1699,9 @@ internal class TvSubtitleTransactionAdapter(
             qualityPreference = validatedState.committed.qualityPreference,
         )
         transition = priorState
-        committedOutputRouteGeneration = playback.outputRouteGeneration
+        committedOutputRouteGeneration = settledCommittedOutputRouteGeneration(
+            playback.outputRouteGeneration,
+        )
         commitInFlight = false
         resetDuringCommit = false
         invalidateLocalMount()
@@ -1678,16 +1738,19 @@ internal class TvSubtitleTransactionAdapter(
         val rollbackOutputRouteGeneration = committedOutputRouteGeneration
         val freshRestore = pendingFreshRestore
             ?.takeIf { it.generation < validatedState.nextGeneration }
-            ?.takeIf { it.identity == validatedState.committed.identity }
+            ?.takeIf { it.identity.playsAs(validatedState.committed.identity) }
         val priorState = freshRestore?.priorState ?: transition.copy(pending = null)
         transition = if (validatedState.committed.identity.requiresPlayerBoundaryConfirmation()) {
             priorState
         } else {
             validatedState
         }
-        committedOutputRouteGeneration = playback.outputRouteGeneration
+        val settledOutputRouteGeneration = settledCommittedOutputRouteGeneration(
+            playback.outputRouteGeneration,
+        )
+        committedOutputRouteGeneration = settledOutputRouteGeneration
         if (queuedMutations.isEmpty()) {
-            desiredOutputRouteGeneration = playback.outputRouteGeneration
+            desiredOutputRouteGeneration = settledOutputRouteGeneration
         }
         val liveContext = context
             ?.takeIf {
@@ -1869,7 +1932,9 @@ internal class TvSubtitleTransactionAdapter(
             }
             if (confirmed) {
                 transition = currentOwner.proposedState.reconcileMaterialisedIdentity(playback)
-                committedOutputRouteGeneration = playback.outputRouteGeneration
+                committedOutputRouteGeneration = settledCommittedOutputRouteGeneration(
+                    playback.outputRouteGeneration,
+                )
                 invalidateLocalMount()
                 failureMessage = null
                 drainSettledPublication(
@@ -1913,7 +1978,7 @@ internal class TvSubtitleTransactionAdapter(
             }
             settlement.phase = PublicationSettlementPhase.Compensating
             if (!rollbackCommittedPlayback(playback, restoreUi = true)) {
-                failureMessage = "Playback publication could not be rolled back."
+                failureMessage = TvSubtitleFailure.RollbackFailed.english
                 publish()
                 finishSettlement(settlement, false)
                 return@launch
@@ -1925,7 +1990,7 @@ internal class TvSubtitleTransactionAdapter(
                 return@launch
             }
             restoreRollbackOwner(compensatedOwner)
-            failureMessage = "The selected subtitle could not be mounted."
+            failureMessage = TvSubtitleFailure.NotMounted.english
             drainSettledPublication(
                 owner = compensatedOwner,
                 confirmed = false,
@@ -1959,7 +2024,7 @@ internal class TvSubtitleTransactionAdapter(
                 return@launch
             }
             if (!settled) {
-                failureMessage = "Playback publication could not be rolled back."
+                failureMessage = TvSubtitleFailure.RollbackFailed.english
                 publish()
                 finishSettlement(settlement, false)
                 return@launch
@@ -1996,13 +2061,13 @@ internal class TvSubtitleTransactionAdapter(
                 return@launch
             }
             if (!rolledBack) {
-                failureMessage = "Playback publication could not be rolled back."
+                failureMessage = TvSubtitleFailure.RollbackFailed.english
                 publish()
                 finishSettlement(settlement, false)
                 return@launch
             }
             restoreRollbackOwner(currentOwner)
-            failureMessage = "The selected subtitle could not be mounted."
+            failureMessage = TvSubtitleFailure.NotMounted.english
             drainSettledPublication(
                 owner = currentOwner,
                 confirmed = false,
@@ -2105,11 +2170,11 @@ internal class TvSubtitleTransactionAdapter(
         ) {
             return
         }
-        if (deferred.identity != transition.committed.identity) {
+        if (!deferred.identity.playsAs(transition.committed.identity)) {
             restoreFreshPreference(deferred.identity, deferred.migrationRequired)
             return
         }
-        if (deferred.identity is SubtitleIdentity.ServerBurnIn) {
+        if (transition.committed.identity is SubtitleIdentity.ServerBurnIn) {
             if (deferred.migrationRequired) persist(transition.committed, current)
             return
         }
@@ -2366,7 +2431,7 @@ internal class TvSubtitleTransactionAdapter(
                     if (rollback.await() && failedContentGeneration == contentGeneration &&
                         failedIntentGeneration == subtitleIntentGeneration
                     ) {
-                        failureMessage = "Embedded subtitles couldn't load. Retrying with a sidecar."
+                        failureMessage = TvSubtitleFailure.EmbeddedRetrying.english
                         publish()
                         requestSidecar()
                     }
@@ -2380,7 +2445,7 @@ internal class TvSubtitleTransactionAdapter(
                     )
                 }
                 invalidateLocalMount()
-                failureMessage = "Embedded subtitles couldn't load. Retrying with a sidecar."
+                failureMessage = TvSubtitleFailure.EmbeddedRetrying.english
                 publish()
                 requestSidecar()
             }
@@ -2395,7 +2460,7 @@ internal class TvSubtitleTransactionAdapter(
         // there is no selected subtitle to report as failed.
         val restoringOff = ownedRestore && pendingLocalRestore?.identity == SubtitleIdentity.Off
         invalidateLocalMount()
-        if (!restoringOff) failureMessage = "The selected subtitle could not be mounted."
+        if (!restoringOff) failureMessage = TvSubtitleFailure.NotMounted.english
         publish()
     }
 
@@ -2458,18 +2523,42 @@ internal class TvSubtitleTransactionAdapter(
             // the onTracksChanged callback may not arrive inside the window at
             // all, so ask rather than wait to be told. The window starts at the
             // first check that finds tracks (or now, if they are already
-            // there), so tracks published just before a check still get a
-            // whole window for their selection to confirm.
+            // there), so tracks published just before a check — including just
+            // before the overall wait cap — still get a whole window for their
+            // selection to confirm.
             var tracksSeen = hasMountableTracks()
             while (true) {
                 delay(LOCAL_MOUNT_TIMEOUT_MS)
                 waited += LOCAL_MOUNT_TIMEOUT_MS
-                if (tracksSeen || waited >= MAX_LOCAL_MOUNT_WAIT_MS) break
+                if (tracksSeen) break
                 tracksSeen = hasMountableTracks()
+                if (!tracksSeen && waited >= MAX_LOCAL_MOUNT_WAIT_MS) break
             }
-            SubDiag.log("mountDeadline FAIL gen=$generation")
+            val selection = pendingLocalSelection?.takeIf { it.generation == generation }
+            val restore = pendingLocalRestore?.takeIf { it.generation == generation }
+            val kind = when {
+                selection != null -> "selection"
+                restore != null -> "restore"
+                else -> "none"
+            }
+            val target = (selection?.identity ?: restore?.identity)?.let(::formatSubtitleIdentityForDiagnostic) ?: "none"
+            val summary = "Subtitle mount deadline expired: gen=$generation kind=$kind target=$target " +
+                "tracksSeen=$tracksSeen hasTracksNow=${hasMountableTracks()} waitedMs=$waited " +
+                "inPlace=${selection?.inPlaceSwitch == true} committedPlayback=${selection?.committedPlayback != null}"
+            SubDiag.log("mountDeadline FAIL $summary")
+            runCatching { Log.w("TvSubtitleTx", summary) }
             failLocalMount(generation)
         }
+    }
+
+    private fun formatSubtitleIdentityForDiagnostic(identity: SubtitleIdentity): String = when (identity) {
+        SubtitleIdentity.Off -> "Off"
+        is SubtitleIdentity.ServerSidecar -> "ServerSidecar(idx=${identity.serverIndex})"
+        is SubtitleIdentity.ServerBurnIn -> "ServerBurnIn(idx=${identity.serverIndex})"
+        is SubtitleIdentity.Embedded ->
+            "Embedded(idx=${identity.serverIndex},cid=${identity.containerTrackId},hls=${identity.hlsRendition != null})"
+        is SubtitleIdentity.Downloaded -> "Downloaded(id=${identity.downloadId})"
+        is SubtitleIdentity.LocalMedia3 -> "LocalMedia3(tid=${identity.media.trackId})"
     }
 
     private fun invalidateLocalMount() {
@@ -2582,6 +2671,13 @@ internal class PlaybackSessionManagerTvSubtitleStagedReplanPort(
      * the session's quality and cap.
      */
     private val inPlayerQuality: suspend (String?) -> PlaybackQualityPair? = { null },
+    /**
+     * Called with the session a stage or commit was about when the server
+     * answers it 410 `playback_session_paused_timeout`: that session is over,
+     * so the player leaves if it still plays it. The failed transaction still
+     * settles as a failure.
+     */
+    private val onPausedTimeout: (sessionId: String) -> Unit = {},
 ) : TvSubtitleStagedReplanPort {
     override suspend fun stage(request: TvSubtitleStageRequest): ApiResult<TvStagedSubtitleCandidate> {
         val input = when (val mapped = request.toManagerStageInput()) {
@@ -2634,9 +2730,13 @@ internal class PlaybackSessionManagerTvSubtitleStagedReplanPort(
                     ),
                 )
             }
-            is ApiResult.Error -> result
+            is ApiResult.Error -> result.alsoLeaveOnPausedTimeout(request.sessionId)
             is ApiResult.NetworkError -> result
         }
+    }
+
+    private fun ApiResult.Error.alsoLeaveOnPausedTimeout(sessionId: String): ApiResult.Error = also {
+        if (playbackServerEnd() == PlaybackServerEnd.PAUSED_TIMEOUT) onPausedTimeout(sessionId)
     }
 
     override suspend fun commit(
@@ -2645,7 +2745,7 @@ internal class PlaybackSessionManagerTvSubtitleStagedReplanPort(
         val handle = candidate.managerHandle ?: return ApiResult.Error(
             code = 409,
             error = "missing_staged_subtitle_handle",
-            message = "The staged subtitle candidate no longer has a commit handle.",
+            message = TvSubtitleFailure.MissingCommitHandle.english,
         )
         return when (
             val result = manager.commitStagedVideoReplan(
@@ -2663,7 +2763,7 @@ internal class PlaybackSessionManagerTvSubtitleStagedReplanPort(
                     outputRouteGeneration = candidate.outputRouteGeneration,
                 ),
             )
-            is ApiResult.Error -> result
+            is ApiResult.Error -> result.alsoLeaveOnPausedTimeout(candidate.sessionId)
             is ApiResult.NetworkError -> result
         }
     }
@@ -2736,22 +2836,22 @@ private fun TvStagedSubtitleCandidate.validationFailure(
     expectedOutputRouteGeneration: Long,
 ): String? {
     if (outputRouteGeneration != expectedOutputRouteGeneration) {
-        return "The candidate was planned for a stale output route."
+        return TvSubtitleFailure.StaleOutputRoute.english
     }
     if (requested.qualityPreferenceSpecified &&
         qualityPreference != requested.qualityPreference
     ) {
-        return "The candidate did not preserve the requested quality."
+        return TvSubtitleFailure.QualityNotPreserved.english
     }
     val sameFile = effectiveMediaFileId == null || effectiveMediaFileId == requestedMediaFileId
     if (sameFile && requested.audioPreferenceSpecified &&
         selectedAudioIndex != requested.audioTrackIndex
     ) {
-        return "The candidate did not select the requested audio track."
+        return TvSubtitleFailure.AudioNotSelected.english
     }
     if (!sameFile) {
         val returnedIdentity = selectedSubtitleIdentity
-            ?: return "The adapted candidate omitted its selected subtitle identity."
+            ?: return TvSubtitleFailure.AdaptedIdentityMissing.english
         return validationFailure(returnedIdentity)
     }
     if (selectedSubtitleIdentity is SubtitleIdentity.Embedded &&
@@ -2764,11 +2864,11 @@ private fun TvStagedSubtitleCandidate.validationFailure(
         is SubtitleIdentity.LocalMedia3,
         -> when {
             (selectedSubtitleIndex ?: -1) != expectedSubtitleIndex ->
-                "The candidate did not preserve the mounted subtitle."
+                TvSubtitleFailure.MountedNotPreserved.english
             expectedSubtitleIndex < 0 && subtitleMode != PlaybackSubtitleModeV3.OFF ->
-                "The candidate did not keep server subtitles off for the client-mounted subtitle."
+                TvSubtitleFailure.ServerSubtitlesNotOff.english
             subtitleMode == PlaybackSubtitleModeV3.BURN_IN ->
-                "The candidate unexpectedly burned in the mounted subtitle."
+                TvSubtitleFailure.MountedBurnedIn.english
             else -> null
         }
         else -> validationFailure(requested.identity)
@@ -2784,7 +2884,7 @@ private fun TvStagedSubtitleCandidate.authoritativeValidatedState(
     val committedIdentity = if (requested.identity.isClientOwnedSubtitle()) {
         validated.committed.identity
     } else {
-        selectedSubtitleIdentity ?: validated.committed.identity
+        (selectedSubtitleIdentity ?: validated.committed.identity).deliveredAs(subtitleMode)
     }
     return validated.copy(
         committed = validated.committed.copy(
@@ -2818,31 +2918,40 @@ private fun TvStagedSubtitleCandidate.validationFailure(
     ) {
         null
     } else {
-        "The candidate did not keep subtitles off."
+        TvSubtitleFailure.SubtitlesNotOff.english
     }
     is SubtitleIdentity.ServerSidecar -> when {
         selectedSubtitleIndex != identity.serverIndex ->
-            "The candidate did not select the requested subtitle."
+            TvSubtitleFailure.SubtitleNotSelected.english
+        // The server burns in a track it will not hand the client as a
+        // sidecar (an ASS track on an HLS transcode, which declares no
+        // attached-font support). The replan has already switched the
+        // session's transcode, so this is the requested track and the only
+        // answer it will give.
+        subtitleMode == PlaybackSubtitleModeV3.BURN_IN -> null
         subtitleMode != PlaybackSubtitleModeV3.RENDER &&
             subtitleMode != PlaybackSubtitleModeV3.CONVERT ->
-            "The candidate did not render the requested sidecar."
-        !hasSidecar -> "The candidate omitted the requested subtitle sidecar."
+            TvSubtitleFailure.SidecarNotRendered.english
+        !hasSidecar -> TvSubtitleFailure.SidecarMissing.english
         else -> null
     }
     is SubtitleIdentity.ServerBurnIn -> when {
         selectedSubtitleIndex != identity.serverIndex ->
-            "The candidate did not select the requested subtitle."
-        subtitleMode != PlaybackSubtitleModeV3.BURN_IN ->
-            "The candidate did not burn in the requested subtitle."
-        else -> null
+            TvSubtitleFailure.SubtitleNotSelected.english
+        subtitleMode == PlaybackSubtitleModeV3.BURN_IN -> null
+        // A sidecar pick committed as burn-in comes back as a sidecar once a
+        // later replan (quality, audio, output route) leaves the transcode.
+        hasSidecar &&
+            (subtitleMode == PlaybackSubtitleModeV3.RENDER || subtitleMode == PlaybackSubtitleModeV3.CONVERT) -> null
+        else -> TvSubtitleFailure.NotBurnedIn.english
     }
     is SubtitleIdentity.Embedded -> if (
         selectedSubtitleIndex == identity.serverIndex &&
         identity.matchesServerSelectedPlan(subtitleMode, hasSidecar)
-    ) null else "The candidate omitted the exact embedded subtitle."
+    ) null else TvSubtitleFailure.EmbeddedMissing.english
     is SubtitleIdentity.Downloaded,
     is SubtitleIdentity.LocalMedia3,
-    -> "A local subtitle identity unexpectedly reached staged validation."
+    -> TvSubtitleFailure.LocalReachedValidation.english
 }
 
 private fun TvSubtitleCommittedPlayback.withRebasedDownloads(
@@ -2881,4 +2990,107 @@ private fun TvSubtitleCommittedPlayback.withRebasedDownloads(
     return copy(
         subtitleTracks = authoritative + downloaded.filterNot { it.index in authoritativeIndexes },
     )
+}
+
+/**
+ * The subtitle-change failures this adapter writes itself. [english] is what
+ * [TvSubtitleTransactionSnapshot.failureMessage] carries (logs, tests); [message]
+ * is the same text in the app language, for the toast.
+ */
+internal enum class TvSubtitleFailure(val english: String, @StringRes val message: Int) {
+    SelectionFailed(
+        "Subtitle selection failed.",
+        CommonR.string.player_subtitles_failure_selectionFailed,
+    ),
+    AdoptionFailed(
+        "Subtitle playback adoption failed.",
+        CommonR.string.player_subtitles_failure_adoptionFailed,
+    ),
+    RollbackFailed(
+        "Playback publication could not be rolled back.",
+        CommonR.string.player_subtitles_failure_rollbackFailed,
+    ),
+    NotMounted(
+        "The selected subtitle could not be mounted.",
+        CommonR.string.player_subtitles_failure_notMounted,
+    ),
+    EmbeddedRetrying(
+        "Embedded subtitles couldn't load. Retrying with a sidecar.",
+        CommonR.string.player_subtitles_failure_embeddedRetrying,
+    ),
+    StaleOutputContext(
+        "The playback context does not match the requested output route.",
+        CommonR.string.player_subtitles_failure_staleOutputContext,
+    ),
+    MissingCommitHandle(
+        "The staged subtitle candidate no longer has a commit handle.",
+        CommonR.string.player_subtitles_failure_missingCommitHandle,
+    ),
+    StaleOutputRoute(
+        "The candidate was planned for a stale output route.",
+        CommonR.string.player_subtitles_failure_staleOutputRoute,
+    ),
+    QualityNotPreserved(
+        "The candidate did not preserve the requested quality.",
+        CommonR.string.player_subtitles_failure_qualityNotPreserved,
+    ),
+    AudioNotSelected(
+        "The candidate did not select the requested audio track.",
+        CommonR.string.player_subtitles_failure_audioNotSelected,
+    ),
+    AdaptedIdentityMissing(
+        "The adapted candidate omitted its selected subtitle identity.",
+        CommonR.string.player_subtitles_failure_adaptedIdentityMissing,
+    ),
+    MountedNotPreserved(
+        "The candidate did not preserve the mounted subtitle.",
+        CommonR.string.player_subtitles_failure_mountedNotPreserved,
+    ),
+    ServerSubtitlesNotOff(
+        "The candidate did not keep server subtitles off for the client-mounted subtitle.",
+        CommonR.string.player_subtitles_failure_serverSubtitlesNotOff,
+    ),
+    MountedBurnedIn(
+        "The candidate unexpectedly burned in the mounted subtitle.",
+        CommonR.string.player_subtitles_failure_mountedBurnedIn,
+    ),
+    SubtitlesNotOff(
+        "The candidate did not keep subtitles off.",
+        CommonR.string.player_subtitles_failure_subtitlesNotOff,
+    ),
+    SubtitleNotSelected(
+        "The candidate did not select the requested subtitle.",
+        CommonR.string.player_subtitles_failure_subtitleNotSelected,
+    ),
+    SidecarNotRendered(
+        "The candidate did not render the requested sidecar.",
+        CommonR.string.player_subtitles_failure_sidecarNotRendered,
+    ),
+    SidecarMissing(
+        "The candidate omitted the requested subtitle sidecar.",
+        CommonR.string.player_subtitles_failure_sidecarMissing,
+    ),
+    NotBurnedIn(
+        "The candidate did not burn in the requested subtitle.",
+        CommonR.string.player_subtitles_failure_notBurnedIn,
+    ),
+    EmbeddedMissing(
+        "The candidate omitted the exact embedded subtitle.",
+        CommonR.string.player_subtitles_failure_embeddedMissing,
+    ),
+    LocalReachedValidation(
+        "A local subtitle identity unexpectedly reached staged validation.",
+        CommonR.string.player_subtitles_failure_localReachedValidation,
+    ),
+    ;
+
+    companion object {
+        /**
+         * The app-language text for a [TvSubtitleTransactionSnapshot.failureMessage],
+         * or null when the message came from the server or an exception.
+         */
+        @StringRes
+        fun messageFor(failureMessage: String): Int? =
+            entries.firstOrNull { it.english == failureMessage }?.message
+    }
 }

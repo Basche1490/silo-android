@@ -10,6 +10,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
+import org.siloserver.silo.common.player.BufferSizingBitrateSource
+import org.siloserver.silo.common.player.formatBufferSizingLogMessage
 import org.siloserver.silo.common.player.seek.ServerReanchorReason
 import org.siloserver.silo.model.diagnostics.DiagnosticsArchive
 import org.siloserver.silo.model.diagnostics.DiagnosticsConsent
@@ -1156,6 +1158,106 @@ class DiagnosticsBundleBuilderTest {
             "{\"redaction_failure\":true}\n".encodeToByteArray(),
             entries.getValue("logs.jsonl").bytes,
         )
+    }
+
+    /**
+     * The hosted collector keeps no playback error attributes, so the codes in
+     * these messages are all a hosted report has. Messages are the ones
+     * PlaybackErrorDiagnosticsTest pins; the old retry line, whose byte counts
+     * read as integer-encoded IPv4 addresses, shipped as a lone marker.
+     */
+    @Test
+    fun hostedBundleKeepsPlaybackErrorCodesInTheMessage() {
+        val messages = listOf(
+            "player error (ERROR_CODE_IO_BAD_HTTP_STATUS, http 410, InvalidResponseCodeException, IOException)",
+            "player error (ERROR_CODE_DECODER_INIT_FAILED, MediaCodecVideoRenderer, " +
+                "DecoderInitializationException, IllegalStateException)",
+            "media load error (media video, ERROR_CODE_IO_BAD_HTTP_STATUS, http 410, InvalidResponseCodeException, IOException)",
+            "media load error (manifest unknown, ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT, HttpDataSourceException, SocketTimeoutException, canceled)",
+            "progressive direct-play retry (StreamResetException CANCEL, try 1, retry_delay_ms=1000)",
+            "progressive direct-play retry exhausted (ProtocolException, try 12)",
+            "session ended remotely (http 410)",
+            "media load error (progressive_live unknown, ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, " +
+                "HttpDataSourceException, SSLHandshakeException, CertificateException)",
+        )
+        val logs = messages.joinToString(separator = "\n", postfix = "\n") { message ->
+            """{"ts":"2026-08-11T00:00:00Z","run":"run-1","lvl":"E","cat":"playback","tag":"Media3Analytics",""" +
+                """"msg":"$message","attrs":{"error_code":2004,"http_status":410,"bytes_loaded":1048576,""" +
+                """"fmt":"video/hevc"}}"""
+        }
+
+        val hosted = builder.build(
+            report(
+                mapOf("device.json" to "{}".encodeToByteArray(), "logs.jsonl" to logs.encodeToByteArray()),
+                DiagnosticsDestinationKind.HOSTED,
+            ),
+            redactionTokens = emptyList(),
+        )
+        val shipped = untar(gunzip(hosted.bytes)).associateBy(TarEntry::name).getValue("logs.jsonl").bytes
+            .decodeToString().lineSequence().filter(String::isNotBlank)
+            .map { Json.parseToJsonElement(it).jsonObject }.toList()
+
+        assertEquals(messages, shipped.map { it.getValue("msg").jsonPrimitive.content })
+        shipped.forEach { line ->
+            assertEquals(setOf("fmt"), line.getValue("attrs").jsonObject.keys)
+        }
+    }
+
+    @Test
+    fun hostedBundlePreservesLoadControlBufferSizingLines() {
+        val mib = 1024 * 1024
+        val messages = listOf(
+            formatBufferSizingLogMessage(
+                targetBytes = 192 * mib,
+                budgetBytes = 192 * mib,
+                heapLimitBytes = 512L * mib,
+                estimatedDepthMs = 21_551,
+                hasDolbyVision = true,
+                bitrateSource = BufferSizingBitrateSource.PLAN,
+            ),
+            formatBufferSizingLogMessage(
+                targetBytes = 10 * mib,
+                budgetBytes = 96 * mib,
+                heapLimitBytes = 192L * mib,
+                estimatedDepthMs = 10_500,
+                hasDolbyVision = false,
+                bitrateSource = BufferSizingBitrateSource.TRACKS,
+            ),
+            formatBufferSizingLogMessage(
+                targetBytes = 138 * mib,
+                budgetBytes = 192 * mib,
+                heapLimitBytes = 0L,
+                estimatedDepthMs = null,
+                hasDolbyVision = false,
+                bitrateSource = BufferSizingBitrateSource.FALLBACK,
+            ),
+            formatBufferSizingLogMessage(
+                targetBytes = 48 * mib,
+                budgetBytes = 48 * mib,
+                heapLimitBytes = 192L * mib,
+                estimatedDepthMs = 0,
+                hasDolbyVision = true,
+                bitrateSource = BufferSizingBitrateSource.ESTIMATE,
+            ),
+        )
+        val logs = messages.joinToString(separator = "\n", postfix = "\n") { message ->
+            """{"ts":"2026-08-11T00:00:00Z","run":"run-1","lvl":"I","cat":"playback","tag":"SiloLoadControl","msg":"$message"}"""
+        }
+
+        val hosted = builder.build(
+            report(
+                mapOf("device.json" to "{}".encodeToByteArray(), "logs.jsonl" to logs.encodeToByteArray()),
+                DiagnosticsDestinationKind.HOSTED,
+            ),
+            redactionTokens = emptyList(),
+        )
+        val shipped = untar(gunzip(hosted.bytes)).associateBy(TarEntry::name).getValue("logs.jsonl").bytes
+            .decodeToString().lineSequence().filter(String::isNotBlank)
+            .map { Json.parseToJsonElement(it).jsonObject }.toList()
+
+        assertEquals(messages, shipped.map { it.getValue("msg").jsonPrimitive.content })
+        assertTrue(messages[2].contains("heap_mib=unknown"))
+        assertTrue(messages[2].contains("depth_ms=unknown"))
     }
 
     private fun report(

@@ -1,5 +1,7 @@
 package org.siloserver.silo.android.ui.screens.player
 
+import org.siloserver.silo.common.R as CommonR
+import org.siloserver.silo.common.i18n.LocaleFormat
 import org.siloserver.silo.model.catalog.editionLabel
 import android.graphics.Rect
 import android.widget.Toast
@@ -15,6 +17,8 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -53,13 +57,14 @@ import org.siloserver.silo.common.ui.LanguageNames
 import org.siloserver.silo.common.player.allowsAudioDelay
 import org.siloserver.silo.common.player.video.markerSkipTarget
 import org.siloserver.silo.common.player.video.ManualMarkerKind
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import org.siloserver.silo.android.R
 import org.siloserver.silo.common.player.NoticeTone
 import org.siloserver.silo.common.player.PlayerNotice
 import org.siloserver.silo.common.player.SleepTimerState
 import org.siloserver.silo.domain.player.BufferingQualityNotice
 import org.siloserver.silo.domain.player.BufferingQualityPill
+import org.siloserver.silo.domain.player.IntroAutoSkipState
 import org.siloserver.silo.model.playback.PLAYBACK_QUALITY_AUTO
 import org.siloserver.silo.model.playback.PlaybackQualityOption
 import org.siloserver.silo.model.playback.playbackQualityMenu
@@ -70,6 +75,9 @@ import org.siloserver.silo.watchtogether.RoomTransportIntent
 import org.siloserver.silo.watchtogether.roomTransportAuthorized
 import org.siloserver.silo.playback.statusLabelFor
 import org.siloserver.silo.playback.timingActionsFor
+import org.siloserver.silo.common.i18n.text
+import org.siloserver.silo.model.catalog.EpisodeLabel
+import org.siloserver.silo.model.catalog.EpisodeCodeStyle
 
 /** How long a failed AI subtitle job stays on screen when its sheet was closed. */
 private const val AI_FAILURE_NOTICE_MS = 8_000L
@@ -214,11 +222,29 @@ fun PlayerOverlay(
     val trickplayThumbnail by viewModel.trickplayThumbnail.collectAsState()
     val introSkipCountdownRun by viewModel.introSkipCountdownRun.collectAsState()
     val introSkipTimerRunning by viewModel.introSkipTimerRunning.collectAsState()
-    // Back while the pill is up dismisses it and is consumed; a second Back
+    val segmentSkipState by viewModel.segmentSkipState.collectAsState()
+    val segmentSkipCountdownRun by viewModel.segmentSkipCountdownRun.collectAsState()
+    val segmentSkipTimerRunning by viewModel.segmentSkipTimerRunning.collectAsState()
+    // The recap and credits pill, as drawn: it yields to Up Next and to the
+    // intro pill, and its only action is a seek, so members who may not seek
+    // never see it.
+    val visibleSegmentSkipState = if (
+        !state.showUpNext && !(introSkipState.isVisible && introPillAllowed) && seekEnabled && !state.isLoading
+    ) {
+        segmentSkipState
+    } else {
+        IntroAutoSkipState.Hidden
+    }
+    // Back while a timed pill is up dismisses it and is consumed; a second Back
     // behaves normally, because by then no pill is showing and this handler is
-    // disabled. The player has no other BackHandler of its own — sheets live in
-    // their own dialog windows, so an open sheet's Back never reaches here.
-    BackHandler(enabled = introSkipState.isVisible && introPillAllowed) { viewModel.onDismissIntroPrompt() }
+    // disabled. The pill that returns with the controls does not take Back,
+    // and Up Next, which hides the pills, keeps it. The player has no other
+    // BackHandler of its own — sheets live in their own dialog windows, so an
+    // open sheet's Back never reaches here.
+    BackHandler(enabled = introSkipState.isTimed && introPillAllowed && !state.showUpNext) {
+        viewModel.onDismissIntroPrompt()
+    }
+    BackHandler(enabled = visibleSegmentSkipState.isTimed) { viewModel.onDismissSegmentPrompt() }
     val bufferingPill by viewModel.bufferingPill.collectAsState()
     val bufferingCountdownRun by viewModel.bufferingCountdownRun.collectAsState()
     val bufferingTimerRunning by viewModel.bufferingTimerRunning.collectAsState()
@@ -226,17 +252,21 @@ fun PlayerOverlay(
     // Hidden under Next Up, as the intro pill is.
     val bufferingPillShown = bufferingPill.isVisible && !state.showUpNext
     // Back on a buffering pill is consumed: Keep quality on the prompt, hide
-    // on the undo. The controller holds its pill while the intro pill shows;
-    // should both still be up, the intro pill takes Back.
-    BackHandler(enabled = bufferingPillShown && !(introSkipState.isVisible && introPillAllowed)) {
+    // on the undo. The controller holds its pill while a skip pill shows;
+    // should both still be up, the timed skip pill takes Back.
+    BackHandler(
+        enabled = bufferingPillShown &&
+            !(introSkipState.isTimed && introPillAllowed) &&
+            !visibleSegmentSkipState.isTimed,
+    ) {
         viewModel.onBufferingBack()
     }
     val bufferingNotice = bufferingNoticeKind?.let { kind ->
         PlayerNotice(
             stringResource(
                 when (kind) {
-                    BufferingQualityNotice.LOWERED -> R.string.buffering_quality_lowered
-                    BufferingQualityNotice.CANT_LOWER -> R.string.buffering_quality_cant_lower
+                    BufferingQualityNotice.LOWERED -> CommonR.string.bufferingQuality_lowered
+                    BufferingQualityNotice.CANT_LOWER -> CommonR.string.bufferingQuality_cantLower
                 },
             ),
             NoticeTone.Info,
@@ -261,7 +291,7 @@ fun PlayerOverlay(
         }
         if (nextGravity != videoGravity) {
             viewModel.onSetVideoGravity(nextGravity)
-            Toast.makeText(context, mobileVideoGravityLabel(nextGravity), Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, context.getString(mobileVideoGravityLabel(nextGravity)), Toast.LENGTH_SHORT).show()
         }
     }
     // Remote "display_message" from the control socket — show transiently.
@@ -281,7 +311,10 @@ fun PlayerOverlay(
         aiJobFailure?.let { failure ->
             // An open sheet shows the reason itself.
             if (!aiTranslateVisible) {
-                aiFailureNotice = PlayerNotice("AI subtitles failed. ${failure.message}", NoticeTone.Warning)
+                aiFailureNotice = PlayerNotice(
+                    context.getString(CommonR.string.player_notice_aiSubtitlesFailed, failure.message.text(context)),
+                    NoticeTone.Warning,
+                )
             }
             viewModel.consumeAiJobFailure(failure)
         }
@@ -355,6 +388,9 @@ fun PlayerOverlay(
         // item's first frame.
         val controlsShown = (alwaysShowControls || state.showControls) && !state.showUpNext && !menuDocked &&
             !state.awaitingFirstFrame
+        // A skip pill that timed out comes back, untimed, while these controls show.
+        LaunchedEffect(controlsShown) { viewModel.onOverlayControlsShownChanged(controlsShown) }
+        DisposableEffect(viewModel) { onDispose { viewModel.onOverlayControlsShownChanged(false) } }
         // Up Next draws the spinner in its own video frame.
         if (spinnerVisible && !controlsShown && !state.showUpNext) {
             PlayerLoadingSpinner(modifier = Modifier.align(Alignment.Center))
@@ -461,7 +497,8 @@ fun PlayerOverlay(
                         modifier = Modifier.size(15.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    val label = roomStatus ?: "${roomSnapshot.memberCount} watching"
+                    val label = roomStatus
+                        ?: pluralStringResource(CommonR.plurals.player_watchParty_memberCount, roomSnapshot.memberCount, roomSnapshot.memberCount)
                     Text(
                         text = label,
                         style = PlayerType.PillLabel.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
@@ -470,11 +507,15 @@ fun PlayerOverlay(
                     )
                     if (isRoomHost && roomSnapshot.code.isNotBlank()) {
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "Code ${roomSnapshot.code}", style = PlayerType.Time.copy(color = PlayerChrome.Graphite))
+                        Text(text = stringResource(CommonR.string.player_watchParty_code, roomSnapshot.code), style = PlayerType.Time.copy(color = PlayerChrome.Graphite))
                     }
                 }
             }
         }
+
+        // Tabletop: how far the seek bar's cluster rises from the bottom of the
+        // controls, so the skip pills sit above it rather than over it.
+        var tabletopPillClearance by remember { mutableStateOf<Dp?>(null) }
 
         // Transport controls (shown/hidden with animation)
         AnimatedVisibility(
@@ -487,11 +528,11 @@ fun PlayerOverlay(
         ) {
             PlayerControls(
                 title = state.title,
-                subtitle = state.subtitle,
+                subtitle = state.displaySubtitle(),
                 eyebrow = playerEyebrow(state),
                 tracksValue = playerTracksValue(state),
                 chapterValue = chapterTitleAt(state.chapters, shownPosition),
-                qualityValue = playbackQualityValueLabel(qualityOptions, activeQualityId, state.qualityPreference),
+                qualityValue = playbackQualityValueLabel(qualityOptions, activeQualityId, state.qualityPreference).text(),
                 pictureInPictureAvailable = pictureInPictureAvailable,
                 onEnterPictureInPicture = onEnterPictureInPicture,
                 isPlaying = state.isPlaying,
@@ -501,18 +542,15 @@ fun PlayerOverlay(
                 duration = state.duration,
                 bufferedPosition = state.bufferedPosition,
                 chapters = state.chapters,
-                intro = state.intro,
-                credits = state.credits,
-                recap = state.recap,
-                preview = state.preview,
+                markers = state.markerTimeline,
                 hasChapters = state.chapters.isNotEmpty(),
                 hasTracks = state.subtitleTracks.isNotEmpty() || state.audioTracks.isNotEmpty(),
                 hasQualityMenu = hasQualityMenu,
                 isOrientationLocked = isOrientationLocked,
                 orientationLockSupported = orientationLockSupported,
                 tabletopMode = tabletopMode,
-                playbackSpeed = playbackSpeed,
                 // A party plays at 1x; the saved speed is never changed from it.
+                playbackSpeed = if (inRoom) 1.0 else playbackSpeed,
                 playbackSpeedEnabled = !inRoom,
                 // A shuffle replaces the series order: no sequential next episode.
                 nextEpisode = state.nextEpisode.takeUnless { inRoom || state.shuffle != null },
@@ -545,14 +583,28 @@ fun PlayerOverlay(
                 scrubThumbnail = trickplayThumbnail,
                 onScrubTarget = viewModel::showTrickplay,
                 castSlot = castSlot,
+                onTabletopPillClearanceChanged = { tabletopPillClearance = it },
             )
         }
 
-        val bottomEndSlotModifier = Modifier
-            .align(Alignment.BottomEnd)
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(bottom = 120.dp, end = 24.dp)
-            .zIndex(2f)
+        // Tabletop controls stack a utility row under the seek bar, so the
+        // fixed offset would land on the bar and the action row; there the
+        // slot sits on the measured cluster instead, which already includes
+        // the navigation inset.
+        val tabletopClearance = tabletopPillClearance?.takeIf { tabletopMode && controlsShown }
+        val bottomEndSlotModifier = if (tabletopClearance != null) {
+            Modifier
+                .align(Alignment.BottomEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(bottom = tabletopClearance + 8.dp, end = 24.dp)
+                .zIndex(2f)
+        } else {
+            Modifier
+                .align(Alignment.BottomEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(bottom = 120.dp, end = 24.dp)
+                .zIndex(2f)
+        }
 
         // Intro skip pill (Hidden / Asking / Skipped).
         // Shares the bottom-end slot with the Up Next card; intro and credits
@@ -579,15 +631,25 @@ fun PlayerOverlay(
             }
         }
 
-        if (!state.showUpNext && !introSkipState.isVisible && seekEnabled && !state.isLoading) {
+        // Recap and credits pill: timed like the intro pill, and back without a
+        // timer while the controls show after it timed out.
+        if (visibleSegmentSkipState.isVisible) {
             val target = markerSkipTarget(state.position, state.markerTimeline)
-            if (target != null) {
-                Box(modifier = bottomEndSlotModifier, contentAlignment = Alignment.BottomEnd) {
-                    MarkerSkipPill(
-                        label = stringResource(if (target.kind == ManualMarkerKind.Recap) R.string.marker_skip_recap else R.string.marker_skip_credits),
-                        onClick = { gatedSeek(target.endSeconds) },
-                    )
-                }
+            Box(modifier = bottomEndSlotModifier, contentAlignment = Alignment.BottomEnd) {
+                IntroAutoSkipBanner(
+                    state = visibleSegmentSkipState,
+                    onSelect = { if (seekEnabled) viewModel.selectSegmentPromptTarget()?.let(onSeek) },
+                    totalSeconds = viewModel.introSkipTotalSeconds,
+                    countdownRun = segmentSkipCountdownRun,
+                    timerRunning = segmentSkipTimerRunning,
+                    skipLabel = stringResource(
+                        if (target?.kind == ManualMarkerKind.Recap) {
+                            CommonR.string.marker_skipRecap
+                        } else {
+                            CommonR.string.marker_skipCredits
+                        },
+                    ),
+                )
             }
         }
 
@@ -687,7 +749,7 @@ fun PlayerOverlay(
             onSelectSubtitle = onSelectSubtitle,
             onDismiss = { tracksSheetVisible = false },
             initialTab = tracksInitialTab,
-            showSearchAction = subtitleToolsAvailable,
+            showSearchAction = subtitleToolsAvailable && subtitleTools.providerSearchAvailable == true,
             showTranslateAction = subtitleToolsAvailable &&
                 subtitleTools.aiStatus?.let { it.enabled || it.transcribeEnabled } == true,
             onSearchSubtitles = {
@@ -793,7 +855,7 @@ fun PlayerOverlay(
             // A party hides speed (session-only 1x) and the version picker.
             showPlaybackSpeed = !inRoom,
             showQuality = hasQualityMenu,
-            qualityLabel = playbackQualityValueLabel(qualityOptions, activeQualityId, state.qualityPreference),
+            qualityLabel = playbackQualityValueLabel(qualityOptions, activeQualityId, state.qualityPreference).text(),
             onOpenQuality = {
                 settingsSheetVisible = false
                 qualitySheetVisible = true
@@ -910,7 +972,7 @@ private fun SleepTimerChip(remainingSeconds: Int) {
     PlayerStatusChip {
         Icon(
             imageVector = Icons.Rounded.Bedtime,
-            contentDescription = "Sleep timer active",
+            contentDescription = stringResource(CommonR.string.player_sleepTimer_active),
             tint = PlayerChrome.Paper,
             modifier = Modifier.size(14.dp),
         )
@@ -937,46 +999,59 @@ private fun PlayerStatusChip(content: @Composable RowScope.() -> Unit) {
  * The small line above the title: "MOVIE · 2026", or "SEVERANCE · S2:E4" for
  * an episode, whose title is then the episode's own.
  */
+@Composable
 internal fun playerEyebrow(state: PlayerViewModel.PlayerUiState): String {
     val series = state.seriesTitle?.takeIf { it.isNotBlank() }
     if (series != null) {
         val code = if (state.seasonNumber != null && state.episodeNumber != null) {
-            "S${state.seasonNumber}:E${state.episodeNumber}"
+            EpisodeLabel.text(
+                state.seasonNumber, state.episodeNumber, state.episodeLabels, state.episodeAirDate, EpisodeCodeStyle.Colon,
+            ).text()
         } else {
             null
         }
         return listOfNotNull(series, code).joinToString(" · ")
     }
     val kind = when {
-        state.contentType == "movie" -> "Movie"
+        state.contentType == "movie" -> stringResource(CommonR.string.player_eyebrow_movie)
         else -> null
     }
     return listOfNotNull(kind, state.subtitle.takeIf { it.isNotBlank() }).joinToString(" · ")
 }
 
 /** The value on the Audio & Subtitles pill: the subtitle language when one is on. */
+@Composable
 internal fun playerTracksValue(state: PlayerViewModel.PlayerUiState): String? =
     if (state.selectedSubtitleIndex >= 0) {
-        subtitleTrackShortLabel(state.subtitleTracks.getOrNull(state.selectedSubtitleIndex), state.selectedSubtitleIndex)
+        subtitleTrackShortLabel(
+            state.subtitleTracks.getOrNull(state.selectedSubtitleIndex),
+            state.selectedSubtitleIndex,
+            trackLabelStrings(),
+        )
     } else {
         null
     }
 
 /** "Large · White · Box" for the settings menu's Subtitle style row. */
+@Composable
 internal fun subtitleStyleSummary(appearance: org.siloserver.silo.model.settings.SubtitleAppearance): String {
-    val size = when (appearance.fontSize) {
-        org.siloserver.silo.model.settings.SubtitleFontSizePreset.Small -> "Small"
-        org.siloserver.silo.model.settings.SubtitleFontSizePreset.Medium -> "Medium"
-        org.siloserver.silo.model.settings.SubtitleFontSizePreset.Large -> "Large"
-        org.siloserver.silo.model.settings.SubtitleFontSizePreset.XLarge -> "Extra large"
-        else -> "Largest"
-    }
-    val background = when (appearance.backgroundStyle) {
-        org.siloserver.silo.model.settings.SubtitleBackgroundStylePreset.Box -> "Box"
-        org.siloserver.silo.model.settings.SubtitleBackgroundStylePreset.Shadow -> "Shadow"
-        org.siloserver.silo.model.settings.SubtitleBackgroundStylePreset.Outline -> "Outline"
-        else -> "No background"
-    }
+    val size = stringResource(
+        when (appearance.fontSize) {
+            org.siloserver.silo.model.settings.SubtitleFontSizePreset.Small -> CommonR.string.player_subtitles_size_small
+            org.siloserver.silo.model.settings.SubtitleFontSizePreset.Medium -> CommonR.string.player_subtitles_size_medium
+            org.siloserver.silo.model.settings.SubtitleFontSizePreset.Large -> CommonR.string.player_subtitles_size_large
+            org.siloserver.silo.model.settings.SubtitleFontSizePreset.XLarge -> CommonR.string.player_subtitles_size_extraLarge
+            else -> CommonR.string.player_subtitles_size_largest
+        },
+    )
+    val background = stringResource(
+        when (appearance.backgroundStyle) {
+            org.siloserver.silo.model.settings.SubtitleBackgroundStylePreset.Box -> CommonR.string.player_subtitles_background_box
+            org.siloserver.silo.model.settings.SubtitleBackgroundStylePreset.Shadow -> CommonR.string.player_subtitles_background_shadow
+            org.siloserver.silo.model.settings.SubtitleBackgroundStylePreset.Outline -> CommonR.string.player_subtitles_background_outline
+            else -> CommonR.string.player_hud_subtitleBackgroundNone
+        },
+    )
     return "$size · $background"
 }
 
@@ -995,10 +1070,11 @@ internal fun previousMobileVideoGravity(current: String): String = when (current
     else -> "fit"
 }
 
-internal fun mobileVideoGravityLabel(value: String): String = when (value) {
-    "fill" -> "Fill"
-    "stretch" -> "Stretch"
-    else -> "Fit"
+@androidx.annotation.StringRes
+internal fun mobileVideoGravityLabel(value: String): Int = when (value) {
+    "fill" -> CommonR.string.player_aspect_fill
+    "stretch" -> CommonR.string.player_aspect_stretch
+    else -> CommonR.string.player_aspect_fit
 }
 
 /**
@@ -1006,33 +1082,39 @@ internal fun mobileVideoGravityLabel(value: String): String = when (value) {
  * and tracks sheets show when opened, so the menu can state the current pick
  * without the user having to open anything.
  */
+@Composable
 internal fun playerVersionLabel(
     versions: List<org.siloserver.silo.model.catalog.FileVersion>,
     selectedIndex: Int,
 ): String {
-    val version = versions.getOrNull(selectedIndex) ?: return "Auto"
+    val version = versions.getOrNull(selectedIndex) ?: return stringResource(CommonR.string.player_versions_auto)
+    val unknownResolution = stringResource(CommonR.string.player_versions_unknownResolution)
     return buildString {
         version.editionLabel?.let { append(it).append(" · ") }
-        append(version.resolution ?: "Unknown")
+        append(version.resolution ?: unknownResolution)
         if (version.hdr) append(" HDR")
     }
 }
 
+@Composable
 internal fun playerAudioLabel(
     tracks: List<org.siloserver.silo.model.catalog.AudioTrack>,
     selectedIndex: Int,
 ): String {
-    val track = tracks.getOrNull(selectedIndex) ?: return "Default"
+    val track = tracks.getOrNull(selectedIndex) ?: return stringResource(CommonR.string.player_tracks_audioDefault)
     // Language first, not title: a container's audio title is often the full
     // codec string ("ATSC A/52B (AC-3, E-AC-3)") and swamps the row.
-    val presentation = audioTrackPresentation(track, selectedIndex)
-    return listOfNotNull(presentation.title, audioChannelsDisplayName(track.channels)).joinToString(" · ")
+    val strings = trackLabelStrings()
+    val presentation = audioTrackPresentation(track, selectedIndex, strings)
+    return listOfNotNull(presentation.title, audioChannelsDisplayName(track.channels, strings)).joinToString(" · ")
 }
 
+@Composable
 internal fun playerSubtitleLabel(
     tracks: List<org.siloserver.silo.model.playback.PlayerSubtitleInfo>,
     selectedIndex: Int,
 ): String {
-    if (selectedIndex < 0) return "Off"
-    return subtitleTrackShortLabel(tracks.getOrNull(selectedIndex), selectedIndex) ?: "Off"
+    val off = stringResource(CommonR.string.player_tracks_subtitlesOff)
+    if (selectedIndex < 0) return off
+    return subtitleTrackShortLabel(tracks.getOrNull(selectedIndex), selectedIndex, trackLabelStrings()) ?: off
 }

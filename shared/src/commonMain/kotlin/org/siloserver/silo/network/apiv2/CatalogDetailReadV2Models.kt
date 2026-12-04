@@ -71,6 +71,7 @@ internal data class ItemDetailReadV2(
     @SerialName("episode_number") val episodeNumber: Int? = null,
     @SerialName("episode_count") val episodeCount: Int? = null,
     @SerialName("air_date") val airDate: String? = null,
+    @SerialName("episode_labels") val episodeLabels: String? = null,
     @SerialName("is_specials") val isSpecials: Boolean? = null,
     @SerialName("user_data") val userData: LeafItemUserDataReadV2? = null,
     @SerialName("user_rating") val userRating: Int? = null,
@@ -156,6 +157,7 @@ internal data class ItemDetailReadV2(
         episodeNumber = episodeNumber,
         episodeCount = episodeCount,
         airDate = airDate,
+        episodeLabels = episodeLabels,
         isSpecials = isSpecials,
         userData = userData?.toDomain(),
         userRating = userRating,
@@ -282,7 +284,8 @@ internal data class LeafItemUserDataReadV2(
     @SerialName("last_file_id") val lastFileId: String? = null,
     @SerialName("last_resolution") val lastResolution: String? = null,
     @SerialName("last_hdr") val lastHdr: Boolean? = null,
-    @SerialName("last_codec_video") val lastCodecVideo: String? = null
+    @SerialName("last_codec_video") val lastCodecVideo: String? = null,
+    @SerialName("last_edition_key") val lastEditionKey: String? = null,
 ) {
     fun toDomain() = LeafItemUserData(
         played = played,
@@ -293,6 +296,7 @@ internal data class LeafItemUserDataReadV2(
         lastResolution = lastResolution,
         lastHdr = lastHdr,
         lastCodecVideo = lastCodecVideo,
+        lastEditionKey = lastEditionKey,
     )
 }
 

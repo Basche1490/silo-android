@@ -167,7 +167,7 @@ them all.
 
 | Part | Files |
 | --- | --- |
-| PlexToZidoo launch, Zidoo control API, playback monitor, skips, Up Next end rule, track mapping, stream relay, capabilities, settings | `android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/external/` |
+| PlexToZidoo launch, Zidoo control API, playback monitor, skips, Up Next end rule, viewer pauses and seeks, learned-limit opt-out, track mapping, stream relay, capabilities, settings | `android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/external/` |
 | Their unit tests | `android-shared/src/androidUnitTest/kotlin/org/siloserver/silo/common/player/external/` |
 | Hand-off, foreground service, screens, Up Next, settings group, interface scale, wiring | `androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/screens/player/external/` |
 | Build and release workflow, signing key | `.github/workflows/zidoo-tv-apk.yml`, `.github/zidoo-debug.keystore` |
@@ -227,12 +227,20 @@ and as an argument where the module builds `ProfileAwayTracker(…)`:
 isCasting = org.siloserver.silo.tv.ui.screens.player.external.ZidooHandoffCoordinator::isHandingOffNow,
 ```
 
-and as an argument where the module builds `PlaybackSessionManager(…)`:
+**`android-shared/src/androidMain/kotlin/org/siloserver/silo/common/di/PlayerInfraModule.kt`**,
+as the `bufferingQualityMode` argument where the module builds the video
+`PlaybackSessionManager(…)` (the unqualified one, not the audiobook one in
+`AndroidTvModule.kt`):
 
 ```kotlin
 // [zidoo-fork] A Zidoo hand-off ignores bandwidth limits learned from Silo's own player.
-bufferingQualityMode = { org.siloserver.silo.tv.ui.screens.player.external.ZidooHandoffCoordinator.bufferingQualityModeNow() },
+bufferingQualityMode = { org.siloserver.silo.common.player.external.ZidooSessionStart.bufferingQualityMode { playerSettings.bufferingQualityModeFlow.first() } },
 ```
+
+It wraps Silo's own value (`playerSettings.bufferingQualityModeFlow.first()`).
+If Silo changes that value, keep Silo's new one inside the braces. Until
+December 2026 this edit sat on the audiobook session manager in
+`AndroidTvModule.kt`, where it never reached a video start.
 
 **`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/navigation/TvAppNavigation.kt`**,
 two imports:
@@ -281,17 +289,21 @@ are the dependencies to check:
   and headers, delivery and play method, `sourceStartPositionSeconds`, the
   `intro`, `credits`, `recap`, `preview` and `markerSegments` markers, series,
   season and episode numbers, access token).
-- **Markers:** `MarkerTimeline.resolve`, `ranges(MarkerKind.Intro)`,
-  `ranges(MarkerKind.Credits)` and `upNextCreditsStart()`. Silo's own player
-  reads markers through them, so the hand-off skips and offers Up Next from the
-  same ranges. A server can list each kind more than once in
-  `marker_segments`; the singular fields hold only the first.
+- **Markers:** `MarkerTimeline.resolve`, `ranges(MarkerKind.Intro)` and
+  `ranges(MarkerKind.Credits)`. Silo's own player reads markers through them,
+  so the hand-off skips the same ranges. A server can list each kind more than
+  once in `marker_segments`; the singular fields hold only the first.
 - **Sessions and progress:** `PlaybackSessionLifecycle` (`reportPosition`,
-  `stop`, `settlePendingPublicationIfCurrent`, `retireUnpublishedSession`,
-  `sessionEndedEvents`) and `PlaybackSessionManager` (`getAccessToken`,
+  `stop`, `settlePendingPublicationIfCurrent`, `retireUnpublishedSession`, and
+  `sessionEndedEvents`, whose `PlaybackSessionEnded` carries the session id
+  and a `PlaybackServerEnd` (`ADMIN` or `PAUSED_TIMEOUT`) with its
+  `exitNotice`) and `PlaybackSessionManager` (`getAccessToken`,
   `confirmVideoSessionPublication`, `rollbackUnpublishedVideoSession`,
-  `abandonActiveVideoSessionIfCurrent`, and its `bufferingQualityMode`
-  constructor parameter with `BufferingQualityMode.NEVER`).
+  `abandonActiveVideoSessionIfCurrent`, and the video manager's
+  `bufferingQualityMode` constructor parameter with
+  `BufferingQualityMode.NEVER`, which `ZidooSessionStart` feeds). The TV
+  starter sends `pausedTimeout = true`, so a hand-off's session, like Silo's
+  own, can be ended by the server when it stays paused too long.
 - **Quality:** `PLAYBACK_QUALITY_AUTO` as the way to ask for the source, and
   the starter's `preferredQualityOverride` and `playbackQualityIntent`.
 - **Streaming:** `resolvePlaybackStreamUrl`, the server accepting the access
@@ -304,11 +316,16 @@ are the dependencies to check:
   models the server plans with (`ClientCodecCapabilities`,
   `ClientPlaybackContext`, the `original_http` delivery).
 - **Up Next:** `CatalogRepository.getEpisodes` and `getSeasons`,
-  `nextEpisodeAfter`, `PlayerSettingsStore.autoPlayNextFlow` and
-  `passOutThresholdFlow`, and `TvRoute.Player`'s arguments. `ZidooEndWatch`
-  follows the rule in `TvPlayerViewModel` that offers Up Next when playback
-  crosses `MarkerTimeline.upNextCreditsStart()`, the start of the last credits
-  range; if Silo changes that rule, follow it.
+  `nextEpisodeAfter`, `PlayerSettingsStore.autoPlayNextFlow`,
+  `passOutThresholdFlow` and `nextUpPromptSecondsFlow`, and `TvRoute.Player`'s
+  arguments. `ZidooEndWatch` follows the rule in `TvPlayerViewModel` that
+  offers Up Next when playback crosses Show Next Up's point,
+  `NextUpPrompt.crossesPromptPoint` (since December 2026 credits markers no
+  longer move it); if Silo changes that rule, follow it. The still-watching
+  count resets on a viewer pause or seek, as `TvPlayerViewModel`'s
+  `resetPassOutStreak` does; `ZidooViewerActivity` spots those. Episode labels
+  come from `EpisodeLabel.englishText` with the start result's `episodeLabels`
+  and `airDate` (sports show an air date instead of S01E02).
 - **Shuffle:** `ShuffleFeatureStore.playback`, and `ShufflePlayback`'s
   `refresh`, `nextPickAfter`, `advance`, `pickAnother`, `stopInBackground`,
   `exhausted` and `scopeLabel`. The shuffle Up Next follows Silo's own
@@ -335,9 +352,9 @@ not undo them; the unit tests named in brackets guard the ones they can.
   (`PLAYBACK_QUALITY_AUTO`; Silo retired Original and turns it into Auto), is
   planned for the Zidoo player's capabilities (`ZidooStartParams`,
   `ZidooPlayerCapabilities`), and sends `learned_limit: ignore` while a
-  hand-off starts (`bufferingQualityModeNow`, the `[zidoo-fork]` edit in
-  `AndroidTvModule.kt`), so a bandwidth limit Silo's own player learned on the
-  box never turns a hand-off into a transcode.
+  hand-off starts (`ZidooSessionStart`, the `[zidoo-fork]` edit in
+  `PlayerInfraModule.kt`), so a bandwidth limit Silo's own player learned on
+  the box never turns a hand-off into a transcode (`ZidooSessionStartTest`).
 - **The relay connects as Silo's own player does.** It uses the player
   transport client (`PLAYER_TRANSPORT_OKHTTP_QUALIFIER`) over HTTP/1.1, tries
   IPv4 before IPv6 (`Ipv4FirstDns`), and carries Silo's local-route marker at
@@ -353,11 +370,20 @@ not undo them; the unit tests named in brackets guard the ones they can.
   mid-credits scene plays; each range skips once, and a jump stops a second
   short of the end of the file (`ZidooSkipPlannerTest`). This follows Silo's
   own player since Silo added `marker_segments`.
-- **Up Next only at the real end.** It appears only when playback crossed into
-  the last end-credits range while playing, or stopped in the last half
-  minute. Stopping partway, seeking into the credits, resuming inside them,
-  and a credits marker in the first half of the episode (opening credits)
-  never trigger it (`ZidooEndWatchTest`).
+- **Up Next only at the real end.** It appears only when playback crossed
+  Show Next Up's point (Settings → Playback → Show Next Up, 30 seconds before
+  the end by default) while playing, or reached the end. With **At end** it
+  appears only at the end. Stopping partway, seeking past that point and
+  resuming past it never trigger it (`ZidooEndWatchTest`). This follows Silo's
+  own player, which since December 2026 no longer opens Up Next at the credits
+  marker.
+- **Pauses and seeks reset the still-watching count.** A pause the Zidoo
+  player reports twice in a row after playback started, or a jump the viewer
+  made, starts the count again, as in Silo's own player. Silo's own seeks
+  (resume correction, intro and credits skips) don't (`ZidooViewerActivityTest`).
+- **The server ending a session stops the Zidoo player.** When the server ends
+  the session (an administrator, or paused too long), Silo stops the Zidoo
+  player and shows Silo's own exit notice for that reason.
 - **Shuffle plays in the Zidoo player.** A shuffle pick hands off like any
   title, and its Up Next is the shuffle's next pick, read from the server when
   the pick ends, as Silo's own player does. Before, a shuffle fell back to
@@ -400,31 +426,42 @@ not undo them; the unit tests named in brackets guard the ones they can.
 ### Testing without the Android SDK
 
 Claude's cloud sessions may not be able to download the Android SDK. Most of
-the External Player tests are plain Kotlin and can still run there, in a small
-Gradle project outside the repository (Kotlin 2.1.20 and the `gradle` already
-installed under `/opt/gradle` work):
+the External Player tests are plain Kotlin and can still run there, outside
+the repository. Copy into one folder:
 
-1. Copy `ZidooStreamRelay.kt`, `ZidooEndWatch.kt`, `ZidooPlaybackMonitor.kt`,
-   `ZidooSkipPlanner.kt`, `ZidooPlayerApi.kt` and `ZidooHandoffLog.kt` from
-   `android-shared/src/androidMain/.../player/external/` into its
-   `src/main/kotlin`, with a stub `android.util.Log` object that has a
-   `w(tag, msg, tr)` function.
-2. Copy `ZidooStreamRelayTest.kt`, `ZidooEndWatchTest.kt`,
-   `ZidooPlaybackMonitorTest.kt`, `ZidooSkipPlannerTest.kt` and
-   `ZidooHandoffLogTest.kt` into its `src/test/kotlin`.
-3. Depend on `com.squareup.okhttp3:okhttp:4.12.0`,
-   `org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2`,
-   `org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1` and
-   `kotlin("test-junit")` (use the versions in `gradle/libs.versions.toml`),
-   and run `gradle test`.
+- from `android-shared/src/androidMain/.../player/external/`: every file
+  except `ZidooPlayerCapabilities.kt`, and `ZidooStreamRelay.kt` unless OkHttp
+  is available;
+- Silo's `NextUpPrompt.kt` and `BufferingQualityMode.kt` from
+  `shared/src/commonMain/.../domain/player/`;
+- a stub `android.util.Log` object with `w`, `i`, `e` and `d` functions;
+- the matching tests from `android-shared/src/androidUnitTest/.../player/external/`.
 
-To check how the coordinator feeds Silo's markers to the skips and Up Next,
-also copy Silo's `shared/.../domain/player/MarkerTimeline.kt`, with stub
+**With downloads** (a small Gradle project, with the versions in
+`gradle/libs.versions.toml`): depend on `kotlinx-coroutines-core`,
+`kotlinx-serialization-json`, `kotlin("test-junit")` and, for the relay,
+`com.squareup.okhttp3:okhttp`, then run `gradle test`.
+
+**Without downloads**, the jars bundled with Gradle in `/opt/gradle/lib` are
+enough: the Kotlin compiler (`kotlin-compiler-embeddable`, `kotlin-stdlib`,
+`kotlin-reflect`, `kotlin-script-runtime`, `kotlin-daemon-embeddable`,
+`trove4j`, `annotations`, plus `kotlinx-coroutines-core-jvm`, which the
+compiler itself needs), `kotlinx-serialization-*-jvm`, `junit-4.13.2` and
+`hamcrest-core`. There is no `kotlin-test` jar, so add a small `kotlin.test`
+file that maps `Test` to `org.junit.Test` and `assertEquals`, `assertTrue` and
+the other asserts to `org.junit.Assert`. Compile with
+`java -cp <compiler jars> org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -Xallow-kotlin-package -no-stdlib -no-reflect -cp <kotlin-stdlib and the library jars> -d out <sources>`
+and run `java -cp out:<jars> org.junit.runner.JUnitCore <test classes>`. In
+December 2026 this ran 70 tests: every External Player test class except
+`ZidooStreamRelayTest` (needs OkHttp) and `ZidooPlayerCapabilitiesTest`
+(needs Silo's serializable playback models).
+
+To check how the coordinator feeds Silo's markers to the skips, also copy
+Silo's `shared/.../domain/player/MarkerTimeline.kt`, with stub
 `TimeRange(start, end)` and `MarkerSegment(kind, startSeconds, endSeconds)`
 data classes in `org.siloserver.silo.model.catalog`.
 
-The tests that need Silo's own models (capabilities, PlexToZidoo launch,
-settings) run only in the GitHub Action.
+The tests that cannot run this way run in the GitHub Action.
 
 ## After an update: check on the Zidoo
 
@@ -434,7 +471,9 @@ Install the new APK from the Downloader address, then check:
 2. Stopping partway and resuming starts where you stopped. A large 4K remux
    may start at 0:00 for a few seconds and then jump there.
 3. An episode with an intro skips it, if Skip Intros is on.
-4. At the end of an episode, Up Next counts down and plays the next one.
+4. At the end of an episode, Up Next counts down and plays the next one. It
+   appears once playback passes Settings → Playback → Show Next Up's point (30
+   seconds before the end unless changed), not when the credits start.
 5. Silo's menus are full size (Settings → Interface Size → Fit Interface to
    TV).
 6. Settings → External Player still lists Play in Zidoo Player, the skip
@@ -458,3 +497,6 @@ Install the new APK from the Downloader address, then check:
 15. Settings → External Player → Hand-off Log opens and lists the latest
     hand-off. When a title doesn't play, a photo of it is the quickest way to
     show Claude what happened.
+16. With Still Watching Prompt set to a small number, pausing during an
+    episode starts the count again: the Hand-off Log says "Viewer paused or
+    seeked", and the next Up Next still counts down.

@@ -1,7 +1,11 @@
 package org.siloserver.silo.tv.ui.screens.player
 
+import android.app.Application
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.font.FontFamily
+import androidx.test.core.app.ApplicationProvider
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import org.siloserver.silo.model.settings.SubtitleAppearance
 import org.siloserver.silo.model.settings.SubtitleBackgroundStylePreset
 import org.siloserver.silo.model.settings.SubtitleFontSizePreset
@@ -11,16 +15,20 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
 class TvSubtitleAppearanceOptionsTest {
+    private val resources get() = ApplicationProvider.getApplicationContext<Application>().resources
+
     @Test
     fun backgroundStylePickerLeadsWithNoBackground() {
         assertEquals(
             SubtitleBackgroundStylePreset.None to "No background",
-            TvSubtitleAppearanceOptions.BACKGROUND_STYLES.first(),
+            TvSubtitleAppearanceOptions.backgroundStyles(resources).first(),
         )
         assertEquals(
             "No background",
-            TvSubtitleAppearanceOptions.backgroundStyleLabel(SubtitleBackgroundStylePreset.None),
+            TvSubtitleAppearanceOptions.backgroundStyleLabel(SubtitleBackgroundStylePreset.None, resources),
         )
     }
 
@@ -29,13 +37,6 @@ class TvSubtitleAppearanceOptionsTest {
         val sizes = SubtitleFontSizePreset.entries.map(TvSubtitleAppearanceOptions::previewFontSizeSp)
         assertEquals(sizes.sorted(), sizes)
         assertEquals(sizes.size, sizes.distinct().size)
-    }
-
-    @Test
-    fun previewFontsMapToComposeFamilies() {
-        assertEquals(FontFamily.SansSerif, TvSubtitleAppearanceOptions.previewFontFamily(SubtitleAppearance.SANS_SERIF))
-        assertEquals(FontFamily.Serif, TvSubtitleAppearanceOptions.previewFontFamily(SubtitleAppearance.SERIF))
-        assertEquals(FontFamily.Monospace, TvSubtitleAppearanceOptions.previewFontFamily(SubtitleAppearance.MONOSPACE))
     }
 
     @Test

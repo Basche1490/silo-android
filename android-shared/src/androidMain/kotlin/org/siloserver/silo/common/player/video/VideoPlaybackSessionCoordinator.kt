@@ -53,6 +53,8 @@ class VideoPlaybackSessionCoordinator(
                     contentType = result.contentType,
                     seasonNumber = result.seasonNumber,
                     episodeNumber = result.episodeNumber,
+                    episodeLabels = result.episodeLabels,
+                    airDate = result.airDate,
                     resolvedEpisodeSelection = result.resolvedEpisodeSelection,
                 )
             }
@@ -63,6 +65,7 @@ class VideoPlaybackSessionCoordinator(
                     message = result.message,
                     diagnosticsCode = result.diagnosticsCode,
                     terminalReason = result.terminalReason,
+                    messageRes = result.messageRes,
                 )
             }
             is VideoPlaybackStartResult.ServerUnreachable -> {

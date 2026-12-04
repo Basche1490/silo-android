@@ -1,5 +1,7 @@
 package org.siloserver.silo.android.ui.screens.detail
 
+import org.siloserver.silo.common.i18n.localizedResources
+import androidx.compose.ui.res.stringResource
 import org.siloserver.silo.android.ui.components.SiloDropdownMenuItem
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +38,7 @@ import org.siloserver.silo.android.ui.theme.SiloBackground
 import org.siloserver.silo.android.ui.theme.SiloDetailActionControl
 import org.siloserver.silo.android.ui.theme.SiloDetailActionControlActive
 import org.siloserver.silo.android.ui.util.rememberDominantColor
+import org.siloserver.silo.common.R as CommonR
 import org.siloserver.silo.common.cards.LocalEpisodeSpoilerPrefs
 import org.siloserver.silo.common.ui.movieDirectorCredit
 import org.siloserver.silo.model.catalog.EpisodeListItem
@@ -71,10 +74,15 @@ fun MovieDetailContent(
     boxSet: org.siloserver.silo.model.catalog.CatalogBoxSetDetail? = null,
     onOpenBoxSet: (org.siloserver.silo.model.catalog.CatalogBoxSet) -> Unit = {},
     onBoxSetMovieClick: (contentId: String, libraryId: String) -> Unit = { _, _ -> },
+    /** The collections row; null shows none. */
+    collectionsRow: org.siloserver.silo.viewmodel.ItemCollectionsRow? = null,
+    onCollectionClick: (org.siloserver.silo.model.section.SectionCollectionCard) -> Unit = {},
+    onCollectionItemClick: (org.siloserver.silo.model.catalog.BrowseItem) -> Unit = {},
     isFavorite: Boolean,
     isInWatchlist: Boolean,
     selectedVersionIndex: Int,
     isAutoVersion: Boolean,
+    preferredQuality: String?,
     selectedAudioIndex: Int?,
     selectedSubtitleIndex: Int?,
     onPlayClick: () -> Unit,
@@ -84,6 +92,7 @@ fun MovieDetailContent(
     onWatchlistClick: () -> Unit,
     onToggleWatched: () -> Unit,
     onVersionSelected: (Int?) -> Unit,
+    onEditionSelected: (String) -> Unit,
     onAudioSelected: (Int?) -> Unit,
     onSubtitleSelected: (Int?) -> Unit,
     onPersonClick: (String) -> Unit,
@@ -123,8 +132,9 @@ fun MovieDetailContent(
     val hasTrackSelectors = detail.versions.isNotEmpty()
     val hasOverflow = onSeriesClick != null || partyAction != null
 
+    val resources = localizedResources()
     val eyebrow = if (detail.type == "episode") {
-        HeroMetadata.episodeEyebrow(detail)
+        HeroMetadata.episodeEyebrow(resources, detail)
     } else {
         null
     }
@@ -187,14 +197,17 @@ fun MovieDetailContent(
                                 detail = detail,
                                 selectedVersionIndex = selectedVersionIndex,
                                 isAutoVersion = isAutoVersion,
+                                preferredQuality = preferredQuality,
                                 onVersionSelected = onVersionSelected,
+                                onEditionSelected = onEditionSelected,
                             )
                             if (audioTracks.isNotEmpty()) {
                                 PlaybackSelectorDivider()
                                 TrackSelectorRow(
                                     icon = Icons.Outlined.AudioFile,
-                                    label = "Audio",
+                                    label = stringResource(CommonR.string.detail_audio),
                                     value = formatAudioValueLabel(
+                                        resources,
                                         audioTracks,
                                         selectedAudioIndex,
                                         selectedVersion?.effectiveAudioTrackIndex,
@@ -207,8 +220,9 @@ fun MovieDetailContent(
                                 PlaybackSelectorDivider()
                                 TrackSelectorRow(
                                     icon = Icons.Outlined.ClosedCaption,
-                                    label = "Subtitles",
+                                    label = stringResource(CommonR.string.detail_subtitles),
                                     value = formatSubtitleValueLabel(
+                                        resources,
                                         subtitleTracks,
                                         selectedSubtitleIndex,
                                         seriesSignature = detail.effectiveSubtitleTrackSignature,
@@ -224,7 +238,7 @@ fun MovieDetailContent(
                 },
             ) {
                 HeroActionStack(
-                    primaryLabel = computePlayLabel(detail),
+                    primaryLabel = computePlayLabel(resources, detail),
                     onPlay = onPlayClick,
                     onPlayFromBeginning = onPlayFromBeginning,
                     resumeStoppedAtLabel = resumeStoppedAtLabel,
@@ -238,7 +252,7 @@ fun MovieDetailContent(
                         { dismiss ->
                             if (onSeriesClick != null) {
                                 SiloDropdownMenuItem(
-                                    text = { Text("Go to Series") },
+                                    text = { Text(stringResource(CommonR.string.detail_goToSeries)) },
                                     onClick = {
                                         dismiss()
                                         onSeriesClick()
@@ -297,13 +311,11 @@ fun MovieDetailContent(
                         it.seasonNumber == selectedSeasonNumber
                     }
                     SectionHeader(
-                        title = selectedSeason?.let(::seriesSeasonSectionTitle) ?: if (
-                            selectedSeasonNumber == 0
-                        ) {
-                            "Specials Episodes"
-                        } else {
-                            "Season $selectedSeasonNumber Episodes"
-                        },
+                        title = selectedSeason?.let { seriesSeasonSectionTitle(resources, it) }
+                            ?: stringResource(
+                                CommonR.string.detail_seasonEpisodes,
+                                phoneSeasonNumberLabel(resources, selectedSeasonNumber),
+                            ),
                     )
                     SeasonEpisodePager(
                         seasons = seasons,
@@ -318,6 +330,7 @@ fun MovieDetailContent(
                         highlightContentId = detail.contentId,
                         showsSeasonSelector = false,
                         allowsSeasonPaging = false,
+                        episodeLabels = detail.episodeLabels,
                     )
                 }
             }
@@ -326,7 +339,7 @@ fun MovieDetailContent(
         if (detail.cast.isNotEmpty()) {
             item(contentType = "detail-cast") {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    SectionHeader(title = "Cast & Crew")
+                    SectionHeader(title = stringResource(CommonR.string.detail_cast))
                     CastCrewSection(
                         cast = detail.cast,
                         onPersonClick = onPersonClick,
@@ -351,6 +364,17 @@ fun MovieDetailContent(
                     currentContentId = detail.contentId,
                     onOpenBoxSet = onOpenBoxSet,
                     onMovieClick = onBoxSetMovieClick,
+                )
+            }
+        }
+
+        // The collections holding the movie, below the box set row (web).
+        if (collectionsRow != null) {
+            item(contentType = "detail-collections") {
+                ItemCollectionsRail(
+                    row = collectionsRow,
+                    onCollectionClick = onCollectionClick,
+                    onItemClick = onCollectionItemClick,
                 )
             }
         }
@@ -425,17 +449,18 @@ internal fun DownloadCircleButton(
     onClick: () -> Unit,
     enabled: Boolean = true,
 ) {
+    val clickable = enabled && LocalDetailActionsReady.current
     val isInFlight = progress != null && !isDownloaded
     Box(
         modifier = Modifier
             .size(42.dp)
-            .alpha(if (enabled) 1f else 0.45f)
+            .alpha(if (clickable) 1f else DetailActionDisabledAlpha)
             .clip(CircleShape)
             .background(
                 if (isDownloaded) SiloDetailActionControlActive
                 else SiloDetailActionControl
             )
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = clickable, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (isInFlight) {
@@ -449,7 +474,9 @@ internal fun DownloadCircleButton(
         }
         Icon(
             imageVector = if (isDownloaded) Icons.Filled.Check else Icons.Filled.Download,
-            contentDescription = if (isDownloaded) "Downloaded" else "Download",
+            contentDescription = stringResource(
+                if (isDownloaded) CommonR.string.detail_downloaded else CommonR.string.detail_download,
+            ),
             tint = Color.White,
             modifier = Modifier.size(if (isDownloaded) 22.dp else 18.dp),
         )

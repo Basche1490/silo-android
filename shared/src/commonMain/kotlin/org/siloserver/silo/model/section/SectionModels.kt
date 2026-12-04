@@ -14,6 +14,10 @@ data class SectionItem(
     @SerialName("series_title") val seriesTitle: String? = null,
     @SerialName("season_number") val seasonNumber: Int? = null,
     @SerialName("episode_number") val episodeNumber: Int? = null,
+    /** The series' episode labels: "air_date" when its numbers are synthetic (sports); absent shows numbers. */
+    @SerialName("episode_labels") val episodeLabels: String? = null,
+    /** An episode card's air date, YYYY-MM-DD, sent when [episodeLabels] is air_date. */
+    @SerialName("air_date") val airDate: String? = null,
     val year: Int = 0,
     val genres: List<String> = emptyList(),
     val status: String? = null,
@@ -59,15 +63,115 @@ data class ResolvedSection(
     val id: String,
     @SerialName("section_type") val sectionType: String,
     val title: String,
+    /**
+     * The shared catalog key whose English is [title] (`home.section.*`),
+     * present only while the title is the server's own text, with its named
+     * arguments. A client that has the key shows its translation; otherwise
+     * [title]. Absent on servers that predate it and for titles someone typed.
+     */
+    @SerialName("title_key") val titleKey: String? = null,
+    @SerialName("title_args") val titleArgs: Map<String, String>? = null,
     val featured: Boolean = false,
     @SerialName("item_limit") val itemLimit: Int = 0,
     @SerialName("total_count") val totalCount: Int = 0,
     @SerialName("is_custom") val isCustom: Boolean = false,
     val customized: Boolean = false,
-    val items: List<SectionItem> = emptyList()
+    val items: List<SectionItem> = emptyList(),
+    /**
+     * A row of collections' cards ([isCollectionRow]), in the row's order.
+     * Such a row has no [items], its [totalCount] counts these cards, and
+     * [itemLimit] does not apply. Empty on every other row.
+     */
+    val collections: List<SectionCollectionCard> = emptyList(),
+    /**
+     * The one library the row's filter names, when the viewer can open it.
+     * A Home row opens its cards' detail pages in this library, as a library
+     * page opens them in its own, so they list only that library's versions
+     * when the server scopes versions to the library. Absent on rows over no
+     * library or several, and on servers before silo-server#5758.
+     */
+    @SerialName("library_id") val libraryId: String? = null,
 ) {
     /** Convenience alias for [sectionType] used by domain layer. */
     val type: String get() = sectionType
+
+    /** [libraryId] as this client's library id. */
+    val libraryIdInt: Int? get() = libraryId?.toIntOrNull()
+
+    /** A row whose cards are collections, not titles (`collection_posters`). */
+    val isCollectionRow: Boolean get() = sectionType == COLLECTION_POSTERS_SECTION_TYPE
+
+    /**
+     * Whether the row has anything to show: its collections for a row of
+     * collections, its titles for every other row.
+     */
+    val hasCards: Boolean get() = if (isCollectionRow) collections.isNotEmpty() else items.isNotEmpty()
+}
+
+/** `section_type` of a row of collections. */
+const val COLLECTION_POSTERS_SECTION_TYPE = "collection_posters"
+
+/**
+ * One card of a row of collections. A [SOURCE_LIBRARY] card opens the server
+ * collection [id] in library [libraryId]; a [SOURCE_USER] card opens the
+ * personal collection [id], made by [creatorProfileId].
+ */
+@Serializable
+data class SectionCollectionCard(
+    // Defaults keep one malformed card from failing the whole Home read;
+    // [isOpenable] then leaves it out.
+    val id: String = "",
+    val source: String = "",
+    val title: String = "",
+    /** The assigned poster or the viewer's collage; blank means the collection placeholder. */
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("poster_thumbhash") val posterThumbhash: String? = null,
+    @SerialName("poster_is_collage") val posterIsCollage: Boolean = false,
+    /**
+     * Server collections with a backdrop: presigned at the size a collection
+     * page's hero uses. Absent on servers before silo-server#4415, on a
+     * collection without one, and always on a personal collection.
+     */
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+    @SerialName("backdrop_thumbhash") val backdropThumbhash: String? = null,
+    /** The titles the viewer sees in the collection. */
+    @SerialName("item_count") val itemCount: Int = 0,
+    /** Server collections: a library the viewer can open that holds it. */
+    @SerialName("library_id") val libraryId: String? = null,
+    /** Personal collections: the profile that made it. */
+    @SerialName("creator_profile_id") val creatorProfileId: String? = null,
+) {
+    val isUserCollection: Boolean get() = source == SOURCE_USER
+
+    /** [libraryId] as this client's library id; null for a personal collection. */
+    val libraryIdInt: Int? get() = libraryId?.toIntOrNull()
+
+    /** Unique within a row: a server and a personal collection may share an id. */
+    val rowKey: String get() = "$source:$id"
+
+    /** Whether this client can open the card: a known source, and a library for a server collection. */
+    val isOpenable: Boolean
+        get() = id.isNotBlank() && when (source) {
+            SOURCE_LIBRARY -> libraryIdInt != null
+            SOURCE_USER -> true
+            else -> false
+        }
+
+    /** The card as a library collection, for the collection cards and routes that take one. */
+    fun toLibraryCollection(): LibraryCollection = LibraryCollection(
+        id = id,
+        name = title,
+        itemCount = itemCount,
+        posterUrl = posterUrl?.takeIf { it.isNotBlank() },
+        posterThumbhash = posterThumbhash?.takeIf { it.isNotBlank() },
+        kind = if (isUserCollection) "user_collections" else "regular",
+        creatorProfileId = creatorProfileId,
+    )
+
+    companion object {
+        const val SOURCE_LIBRARY = "library"
+        const val SOURCE_USER = "user"
+    }
 }
 
 @Serializable
@@ -138,3 +242,19 @@ data class LibraryUngroupedSection(
     @SerialName("sort_order") val sortOrder: Int = Int.MAX_VALUE,
     val collections: List<LibraryCollection> = emptyList(),
 )
+
+/**
+ * What an episode's poster card prints: its series as the card title, then
+ * the episode code and [episodeTitle] as the caption ("S01E02 • Pilot"), as
+ * the web and Apple cards do. [episodeTitle] is null when it is blank or only
+ * repeats the series name.
+ */
+data class EpisodeCardLabel(val seriesTitle: String, val episodeTitle: String?)
+
+/** This item's [EpisodeCardLabel]; null unless it is an episode with a series title. */
+fun SectionItem.episodeCardLabel(): EpisodeCardLabel? {
+    if (!type.equals("episode", ignoreCase = true)) return null
+    val series = seriesTitle?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val episode = title.trim().takeIf { it.isNotEmpty() && !it.equals(series, ignoreCase = true) }
+    return EpisodeCardLabel(series, episode)
+}

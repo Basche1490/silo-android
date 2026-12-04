@@ -1,6 +1,11 @@
 package org.siloserver.silo.common.player
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.database.ContentObserver
+import android.media.AudioDeviceCallback
 import android.media.AudioFormat
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -9,6 +14,7 @@ import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -23,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicLong
 
 data class AudioDiagnosticsSnapshot(
@@ -42,6 +49,11 @@ data class AudioPlaybackRouteSnapshot(
 /**
  * Identity used to decide whether playback must be replanned for a new output.
  *
+ * Volatile per-device route hashes (ephemeral AudioFlinger port ids, addresses,
+ * and pre-API-33 unrelated connected outputs) are excluded because the server
+ * never receives them and `PlaybackOutputContext.hasSamePlanningRouteAs` only
+ * compares planning fields. Route hashes remain in [diagnosticsSnapshot].
+ *
  * Spatializer enablement is deliberately excluded. Android can toggle it while
  * Media3 tears down and recreates an audio sink, so including it makes a player
  * remount look like a physical route change and feeds the remount back into
@@ -50,17 +62,14 @@ data class AudioPlaybackRouteSnapshot(
  */
 internal data class AudioPlanningRouteIdentity(
     val sinkType: String,
-    val routeHashes: List<String>,
     val capabilities: AudioPassthroughCapabilities,
 )
 
 internal fun audioPlanningRouteIdentity(
     sinkType: String,
-    routeHashes: List<String>,
     capabilities: AudioPassthroughCapabilities,
 ): AudioPlanningRouteIdentity = AudioPlanningRouteIdentity(
     sinkType = sinkType,
-    routeHashes = routeHashes.distinct().sorted(),
     capabilities = capabilities.copy(spatializerEnabled = false),
 )
 
@@ -71,8 +80,8 @@ internal fun audioPlanningRouteIdentity(
  *
  * Backed by [AudioCapabilitiesReceiver], which monitors:
  * - `Intent.ACTION_HDMI_AUDIO_PLUG` (TV form factor — AVR power on/off, EDID renegotiation)
- * - `AudioDeviceCallback` adds/removes (Bluetooth pair, USB DAC plug)
- * - `Settings.Global.ENCODED_SURROUND_OUTPUT` (the user "force Atmos" toggle on most TVs)
+ * - `AudioDeviceCallback` adds/removes (Q+ in Media3; pre-Q registered here)
+ * - Global surround settings (pre-Q evidence is invalidated here independently of Media3)
  * - `Spatializer.OnSpatializerStateChangedListener` on Android 12+
  *
  * The manager registers at construction and lives for the application lifetime
@@ -82,9 +91,18 @@ internal fun audioPlanningRouteIdentity(
 @UnstableApi
 class AudioCapabilityManager(
     context: Context,
+    /**
+     * Quiet period before hardware audio/display callbacks publish a new route
+     * snapshot and advance [outputRouteGeneration]. Absorbs transient HDMI
+     * hotplug / AVR EDID / display mode flaps at the source so `outputContextId`
+     * never churns when a flap returns to the same planning route.
+     */
+    private val routeSettleDelayMs: Long = DEFAULT_ROUTE_SETTLE_DELAY_MS,
 ) {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
 
     private val mediaAttrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -104,14 +122,19 @@ class AudioCapabilityManager(
     )
     private var routeSnapshotInitialized = false
     private var planningRouteIdentity: AudioPlanningRouteIdentity? = null
+    private var latestReceivedCapabilities: AudioCapabilities? = null
+    private var latestSpatializerEnabled: Boolean? = null
+    private var pendingAudioRefresh = false
+    private var pendingPreQRefresh = false
+    private var pendingDisplayRefresh = false
+    private val settleRouteRunnable = Runnable { flushSettledRouteUpdate() }
 
-    private fun publishCapabilities(next: AudioPassthroughCapabilities) {
+    private fun publishAudioCapabilitiesLocked(next: AudioPassthroughCapabilities) {
         val capabilitiesChanged = _capabilities.value != next
         val devices = runCatching(::currentOutputDevices).getOrDefault(emptyList())
         val sinkType = sinkType(devices)
         val nextRouteIdentity = audioPlanningRouteIdentity(
             sinkType = sinkType,
-            routeHashes = devices.map(::routeHash),
             capabilities = next,
         )
         val routeChanged = planningRouteIdentity != nextRouteIdentity
@@ -138,15 +161,126 @@ class AudioCapabilityManager(
         )
     }
 
-    private fun bumpOutputRouteGeneration() {
-        val generation = generationCounter.incrementAndGet()
-        playbackRouteSnapshot = AudioPlaybackRouteSnapshot(
-            sinkType = currentSinkType(),
-            routeGeneration = generation,
-            capabilities = _capabilities.value.immutableCopy(),
-        )
-        routeSnapshotInitialized = true
-        _outputRouteGeneration.value = generation
+    internal fun publishSpatializerEnabled(enabled: Boolean) {
+        synchronized(stateLock) {
+            latestSpatializerEnabled = enabled
+            val current = _capabilities.value
+            if (current.spatializerEnabled == enabled && routeSnapshotInitialized) return
+            val next = current.copy(spatializerEnabled = enabled)
+            playbackRouteSnapshot = playbackRouteSnapshot.copy(
+                capabilities = next.immutableCopy(),
+            )
+            _capabilities.value = next
+        }
+    }
+
+    private fun scheduleRouteRefresh(
+        audio: Boolean = false,
+        receivedCaps: AudioCapabilities? = null,
+        reReadPreQ: Boolean = false,
+        display: Boolean = false,
+    ) {
+        synchronized(stateLock) {
+            if (audio) {
+                pendingAudioRefresh = true
+                if (receivedCaps != null) latestReceivedCapabilities = receivedCaps
+                if (reReadPreQ) pendingPreQRefresh = true
+            }
+            if (display) {
+                pendingDisplayRefresh = true
+            }
+            mainHandler.removeCallbacks(settleRouteRunnable)
+            if (routeSettleDelayMs > 0L) {
+                mainHandler.postDelayed(settleRouteRunnable, routeSettleDelayMs)
+            } else {
+                mainHandler.post(settleRouteRunnable)
+            }
+        }
+    }
+
+    private fun flushSettledRouteUpdate() {
+        synchronized(stateLock) {
+            val refreshAudio = pendingAudioRefresh
+            val refreshPreQ = pendingPreQRefresh
+            val refreshDisplay = pendingDisplayRefresh
+            val receivedCaps = latestReceivedCapabilities
+            pendingAudioRefresh = false
+            pendingPreQRefresh = false
+            pendingDisplayRefresh = false
+            if (!refreshAudio && !refreshDisplay) return
+
+            var nextCaps: AudioPassthroughCapabilities? = null
+            var nextSinkType: String? = null
+            var nextIdentity: AudioPlanningRouteIdentity? = null
+            var capabilitiesChanged = false
+            var audioRouteChanged = false
+            if (refreshAudio) {
+                val rawCaps = if (refreshPreQ || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    AudioCapabilities.getCapabilities(appContext, mediaAttrs, null, emptyList())
+                } else {
+                    receivedCaps ?: AudioCapabilities.getCapabilities(appContext, mediaAttrs, null, emptyList())
+                }
+                val mapped = mapCapabilitiesLocked(rawCaps)
+                val devices = runCatching(::currentOutputDevices).getOrDefault(emptyList())
+                val sink = sinkType(devices)
+                val identity = audioPlanningRouteIdentity(
+                    sinkType = sink,
+                    capabilities = mapped,
+                )
+                nextCaps = mapped
+                nextSinkType = sink
+                nextIdentity = identity
+                capabilitiesChanged = _capabilities.value != mapped
+                audioRouteChanged = planningRouteIdentity != identity
+            }
+
+            var displayChanged = false
+            var nextDisplayHdr: DisplayHdrProbeResult? = null
+            if (refreshDisplay) {
+                val probed = DisplayHdrProbe.probeDetailed(appContext, playbackDisplayId)
+                if (probed != lastDisplayHdr) {
+                    displayChanged = true
+                    nextDisplayHdr = probed
+                }
+            }
+
+            val routeChanged = audioRouteChanged || displayChanged
+            if (!capabilitiesChanged && !routeChanged && routeSnapshotInitialized) return
+
+            val generation = if (routeChanged) {
+                generationCounter.incrementAndGet()
+            } else {
+                _outputRouteGeneration.value
+            }
+            if (nextDisplayHdr != null) {
+                lastDisplayHdr = nextDisplayHdr
+            }
+            // Display-only changes keep the last coherent audio snapshot so a
+            // display event mid-flap cannot pin a transient sink in the snapshot.
+            val publishedSinkType = nextSinkType ?: playbackRouteSnapshot.sinkType
+            val publishedCapabilities = nextCaps ?: playbackRouteSnapshot.capabilities
+            playbackRouteSnapshot = AudioPlaybackRouteSnapshot(
+                sinkType = publishedSinkType,
+                routeGeneration = generation,
+                capabilities = publishedCapabilities.immutableCopy(),
+            )
+            if (nextIdentity != null) {
+                planningRouteIdentity = nextIdentity
+            }
+            routeSnapshotInitialized = true
+            if (nextCaps != null) {
+                _capabilities.value = nextCaps
+            }
+            _outputRouteGeneration.value = generation
+            if (nextCaps != null) {
+                Log.i(
+                    TAG,
+                    "Audio output capabilities updated: " +
+                        "codecs=${nextCaps.passthroughCodecs} maxChannels=${nextCaps.maxChannels} " +
+                        "entries=${nextCaps.entries}",
+                )
+            }
+        }
     }
 
     // Compared as the detailed result so an evidence-tier change (a probe
@@ -166,29 +300,65 @@ class AudioCapabilityManager(
     @Volatile
     var playbackDisplayId: Int? = null
         set(value) {
-            field = value
-            publishDisplayCapabilitiesIfChanged()
+            synchronized(stateLock) {
+                field = value
+                publishDisplayCapabilitiesIfChangedLocked()
+            }
         }
 
-    private fun publishDisplayCapabilitiesIfChanged() {
+    private fun publishDisplayCapabilitiesIfChangedLocked() {
         val next = DisplayHdrProbe.probeDetailed(appContext, playbackDisplayId)
         if (next == lastDisplayHdr) return
         lastDisplayHdr = next
-        bumpOutputRouteGeneration()
+        val generation = generationCounter.incrementAndGet()
+        // Keep the last coherent audio snapshot; never sample a potentially
+        // mid-flap sink outside the settled audio update path.
+        playbackRouteSnapshot = playbackRouteSnapshot.copy(
+            routeGeneration = generation,
+        )
+        routeSnapshotInitialized = true
+        _outputRouteGeneration.value = generation
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
-        override fun onDisplayAdded(displayId: Int) = publishDisplayCapabilitiesIfChanged()
-        override fun onDisplayRemoved(displayId: Int) = publishDisplayCapabilitiesIfChanged()
-        override fun onDisplayChanged(displayId: Int) = publishDisplayCapabilitiesIfChanged()
+        override fun onDisplayAdded(displayId: Int) = scheduleRouteRefresh(display = true)
+        override fun onDisplayRemoved(displayId: Int) = scheduleRouteRefresh(display = true)
+        override fun onDisplayChanged(displayId: Int) = scheduleRouteRefresh(display = true)
     }
 
     private val receiver = AudioCapabilitiesReceiver(
         appContext,
-        AudioCapabilitiesReceiver.Listener { caps -> publishCapabilities(mapCapabilities(caps)) },
+        AudioCapabilitiesReceiver.Listener { caps ->
+            scheduleRouteRefresh(audio = true, receivedCaps = caps)
+        },
         mediaAttrs,
         /* routedDevice = */ null,
     )
+
+    // Media3 only notifies when its merged capabilities change. On Amazon a
+    // forced surround setting can hide HDMI unplug/EDID changes, so pre-Q must
+    // also refresh the sink evidence independently of that merged result.
+    private val hdmiEvidenceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!isInitialStickyBroadcast) {
+                scheduleRouteRefresh(audio = true, reReadPreQ = true)
+            }
+        }
+    }
+
+    // Media3 only registers its device callback on Q+. Before Q a USB,
+    // Bluetooth, wired or line output can own playback while HDMI stays plugged.
+    private val preQDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) =
+            scheduleRouteRefresh(audio = true, reReadPreQ = true)
+        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) =
+            scheduleRouteRefresh(audio = true, reReadPreQ = true)
+    }
+
+    private val preQSurroundSettingsObserver = object : ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) =
+            scheduleRouteRefresh(audio = true, reReadPreQ = true)
+    }
 
     // Spatializer (Android 12+ / API 31+). The head-tracking + enabled state
     // flips independently of the audio route (e.g. plugging in BT head-tracked
@@ -205,8 +375,8 @@ class AudioCapabilityManager(
     private val spatializerBridge: Any? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
             runCatching {
-                SpatializerBridge(audioManager) { enabled ->
-                    publishCapabilities(_capabilities.value.copy(spatializerEnabled = enabled))
+                SpatializerBridge(audioManager, Executor(mainHandler::post)) { enabled ->
+                    publishSpatializerEnabled(enabled)
                 }
             }.getOrNull()
         } else null
@@ -216,39 +386,69 @@ class AudioCapabilityManager(
         // later changes. Discarding this value leaves a stable HDMI route at
         // the empty default forever because no route-change callback follows.
         val initialCapabilities = receiver.register()
-        publishCapabilities(mapCapabilities(initialCapabilities))
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            audioManager.registerAudioDeviceCallback(preQDeviceCallback, mainHandler)
+            for (setting in PRE_Q_SURROUND_SETTINGS) {
+                appContext.contentResolver.registerContentObserver(
+                    Settings.Global.getUriFor(setting), false, preQSurroundSettingsObserver,
+                )
+            }
+            appContext.registerReceiver(
+                hdmiEvidenceReceiver,
+                IntentFilter(AudioManager.ACTION_HDMI_AUDIO_PLUG),
+                /* broadcastPermission = */ null,
+                mainHandler,
+            )
+        }
+        synchronized(stateLock) {
+            latestReceivedCapabilities = initialCapabilities
+            publishAudioCapabilitiesLocked(mapCapabilitiesLocked(initialCapabilities))
+        }
         (appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
-            ?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+            ?.registerDisplayListener(displayListener, mainHandler)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
             runCatching { (spatializerBridge as? SpatializerBridge)?.subscribe() }
         }
     }
 
-    private fun mapCapabilities(caps: AudioCapabilities): AudioPassthroughCapabilities {
+    private fun mapCapabilitiesLocked(caps: AudioCapabilities): AudioPassthroughCapabilities {
         // The platform can accept DTS for a sink that does not decode it (an
         // Amlogic box in front of an LG 2025 TV); never claim passthrough there.
         val sinkDecodesDts by lazy { HdmiSinkDtsSupport.hdmiSinkDecodesDts(appContext) }
+        val preQ = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+        val rawSinkReport = if (preQ) readHdmiAudioSinkReport() else null
+        // Codec claims and entries use only a trusted report. An untrusted one
+        // may still lower the channel ceiling below Media3's, never raise it.
+        val sinkReport = rawSinkReport?.takeIf { preQHdmiEvidenceIsTrusted() }
         val supportedEncodings = encodingSupport.filter { support ->
             Build.VERSION.SDK_INT >= support.minSdk &&
-                caps.supportsEncoding(support.encoding) &&
+                (caps.supportsEncoding(support.encoding) ||
+                    (preQ && support.codec == "dts" &&
+                        sinkReport?.encodings?.contains(AudioFormat.ENCODING_DTS_HD) == true &&
+                        caps.supportsEncoding(AudioFormat.ENCODING_DTS_HD))) &&
                 (support.codec !in DTS_CODECS || sinkDecodesDts)
         }
         val codecs = supportedEncodings.map(EncodingSupport::codec)
 
-        val spatializerEnabled =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+        val spatializerEnabled = latestSpatializerEnabled
+            ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
                 runCatching { (spatializerBridge as? SpatializerBridge)?.isEnabled() }.getOrNull() ?: false
             } else false
 
-        // Media3's aggregate maxChannelCount is not enough for route planning:
-        // an AVR can accept eight-channel TrueHD but only six-channel AC3, for
-        // example. Probe each encoded format and emit exact entries for V3.
-        val entries = probePassthroughEntries(supportedEncodings)
-        val maxChannels = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // Q+ probes each encoded format: Media3's aggregate maxChannelCount
+        // alone cannot describe per-codec layouts. Pre-Q uses only explicit
+        // HDMI sink evidence, never Media3's default/forced surround values.
+        val entries = probePassthroughEntries(supportedEncodings, sinkReport)
+        // This ceiling also bounds decoded/transcoded audio. Pre-Q entries
+        // deliberately cap lossy codecs below the sink's PCM channel ceiling.
+        val maxChannels = if (preQ) {
+            val media3Ceiling = caps.maxChannelCount.coerceAtLeast(2)
+            sinkReport?.maxChannelCount
+                ?: rawSinkReport?.let { minOf(it.maxChannelCount, media3Ceiling).coerceAtLeast(2) }
+                ?: media3Ceiling
+        } else {
             entries.flatMap(AudioPassthroughEntry::channelCounts).maxOrNull()
                 ?: caps.maxChannelCount.coerceAtLeast(2)
-        } else {
-            caps.maxChannelCount.coerceAtLeast(2)
         }
 
         return AudioPassthroughCapabilities(
@@ -358,46 +558,76 @@ class AudioCapabilityManager(
         else -> 6
     }
 
+    private fun readHdmiAudioSinkReport(): HdmiAudioSinkReport? = runCatching {
+        hdmiAudioSinkReport(
+            appContext.registerReceiver(null, IntentFilter(AudioManager.ACTION_HDMI_AUDIO_PLUG)),
+        )
+    }.getOrNull()
+
     /**
-     * Probe the channel layouts the current sink accepts for every encoded
-     * format we advertise. Android before API 29 has no route-specific direct
-     * playback probe, so those devices intentionally omit layout entries and
-     * remain on the server's conservative compatibility path.
+     * Pre-Q cannot query the selected media route or per-codec HDMI profiles.
+     * Trust a plugged HDMI report only with no competing USB, Bluetooth,
+     * wired, line, dock or hearing-aid output and with automatic surround
+     * policy. Pre-Q media routing picks a digital dock or a hearing aid ahead
+     * of HDMI; [AudioDeviceInfo.TYPE_DOCK] also covers analog docks, which
+     * rank below HDMI, so those fail closed. Android 9 can
+     * add policy-forced formats to the HDMI port itself, so an explicit report
+     * alone is insufficient. Media3's forced external-surround override is
+     * likewise unproven, so it fails closed.
+     * Inspection failures never earn entries. The raw report still supplies
+     * the aggregate ceiling used for decoded audio.
+     */
+    private fun preQHdmiEvidenceIsTrusted(): Boolean = runCatching {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        if (outputs.any {
+                sinkCategory(it) in setOf("usb", "bluetooth", "wired") ||
+                    it.type == AudioDeviceInfo.TYPE_DOCK || it.type == AudioDeviceInfo.TYPE_HEARING_AID
+            }
+        ) return@runCatching false
+        val resolver = appContext.contentResolver
+        val surroundPolicy = Settings.Global.getString(resolver, "encoded_surround_output")
+        if (surroundPolicy != null && surroundPolicy.toIntOrNull() != 0) return@runCatching false
+        // external_surround_sound_enabled is deliberately not consulted: a Fire
+        // TV Cube (Fire OS 7) set to Surround Sound "Best Available" reports 0,
+        // and Media3 merges the HDMI report whatever its value. The AC3/E-AC3
+        // Media3 adds when it is 1 cannot earn entries, because entries only
+        // cover encodings in the raw HDMI report.
+        Settings.Global.getInt(resolver, "use_external_surround_sound_flag", 0) != 1
+    }.getOrDefault(false)
+
+    /**
+     * Probe encoded layouts on Q+, or derive them from the HDMI sink's own
+     * encoding list and channel ceiling on older releases, after checking route
+     * ownership and surround policy. Defaults or forced capabilities cannot
+     * earn entries; [buildPassthroughEntries] bounds the per-codec claims.
      */
     private fun probePassthroughEntries(
         encodings: List<EncodingSupport>,
+        sinkReport: HdmiAudioSinkReport?,
     ): List<AudioPassthroughEntry> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return emptyList()
+        // All classes used here exist on minSdk 24. Newer direct-playback
+        // methods stay behind the existing version checks below.
+        val audioAttrs by lazy {
+            android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
         }
-        val audioAttrs = android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
-            .build()
-        val layoutsToProbe = PASSTHROUGH_LAYOUT_PROBES
-        return encodings.mapNotNull { support ->
-            val channelCounts = sortedSetOf<Int>()
-            val layouts = sortedSetOf<String>()
-            for (candidate in layoutsToProbe) {
+        return buildPassthroughEntries(
+            sdkInt = Build.VERSION.SDK_INT,
+            encodings = encodings,
+            hdmiSinkReport = { sinkReport },
+            supportsLayout = { support, candidate ->
                 val format = runCatching {
                     AudioFormat.Builder()
                         .setEncoding(support.encoding)
                         .setSampleRate(48_000)
                         .setChannelMask(candidate.channelMask)
                         .build()
-                }.getOrNull() ?: continue
-                val ok = supportsBitstreamOutput(format, audioAttrs)
-                if (ok) {
-                    channelCounts += candidate.channelCount
-                    layouts += candidate.layoutNames
-                }
-            }
-            if (channelCounts.isEmpty() || layouts.isEmpty()) null else AudioPassthroughEntry(
-                codec = support.codec,
-                channelCounts = channelCounts.toList(),
-                layouts = layouts.toList(),
-            )
-        }
+                }.getOrNull()
+                format != null && supportsBitstreamOutput(format, audioAttrs)
+            },
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -411,10 +641,8 @@ class AudioCapabilityManager(
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             AudioTrack.isDirectPlaybackSupported(format, attributes)
         } else {
-            // API 29 introduced the query. Below it the platform cannot be
-            // asked, and runCatching was silently answering "no passthrough" —
-            // so pre-Q devices were transcoding audio they could have played
-            // directly. Same answer, but now it is a deliberate one.
+            // Pre-Q cannot query direct playback. Its entries are derived
+            // separately from the HDMI sink report, never from this probe.
             false
         }
     }.getOrDefault(false)
@@ -425,25 +653,36 @@ class AudioCapabilityManager(
         val layoutNames: List<String>,
     )
 
-    private data class EncodingSupport(
+    internal data class EncodingSupport(
         val codec: String,
         val encoding: Int,
         val minSdk: Int = 1,
+        val maxChannels: Int = 8,
     )
 
-    private companion object {
-        const val TAG = "AudioCapabilityMgr"
-        const val ROUTE_HASH_BYTES = 16
-        val DTS_CODECS = setOf("dts", "dts_hd")
+    companion object {
+        /**
+         * Quiet window before hardware audio/display callbacks advance
+         * [outputRouteGeneration]. Matches the track-selection settle window so
+         * transient HDMI hotplug / AVR EDID / display mode flaps coalesce.
+         */
+        const val DEFAULT_ROUTE_SETTLE_DELAY_MS = 1_500L
 
-        val encodingSupport = listOf(
-            EncodingSupport("ac3", AudioFormat.ENCODING_AC3),
+        private const val TAG = "AudioCapabilityMgr"
+        private const val ROUTE_HASH_BYTES = 16
+        private val DTS_CODECS = setOf("dts", "dts_hd")
+        private val PRE_Q_SURROUND_SETTINGS = listOf(
+            "encoded_surround_output", "use_external_surround_sound_flag", "external_surround_sound_enabled",
+        )
+
+        private val encodingSupport = listOf(
+            EncodingSupport("ac3", AudioFormat.ENCODING_AC3, maxChannels = 6),
             EncodingSupport("eac3", AudioFormat.ENCODING_E_AC3),
-            EncodingSupport("eac3_joc", AudioFormat.ENCODING_E_AC3_JOC, Build.VERSION_CODES.P),
-            EncodingSupport("dts", AudioFormat.ENCODING_DTS),
+            EncodingSupport("eac3_joc", AudioFormat.ENCODING_E_AC3_JOC, Build.VERSION_CODES.P, maxChannels = 6),
+            EncodingSupport("dts", AudioFormat.ENCODING_DTS, maxChannels = 6),
             EncodingSupport("dts_hd", AudioFormat.ENCODING_DTS_HD, Build.VERSION_CODES.M),
             EncodingSupport("truehd", AudioFormat.ENCODING_DOLBY_TRUEHD, Build.VERSION_CODES.N_MR1),
-            EncodingSupport("ac4", AudioFormat.ENCODING_AC4, Build.VERSION_CODES.P),
+            EncodingSupport("ac4", AudioFormat.ENCODING_AC4, Build.VERSION_CODES.P, maxChannels = 6),
         )
     }
 }
@@ -460,6 +699,7 @@ class AudioCapabilityManager(
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.S_V2)
 private class SpatializerBridge(
     audioManager: AudioManager,
+    private val callbackExecutor: Executor,
     private val onEnabledChanged: (Boolean) -> Unit,
 ) {
     private val spatializer: android.media.Spatializer = audioManager.spatializer
@@ -476,7 +716,7 @@ private class SpatializerBridge(
     }
 
     fun subscribe() {
-        spatializer.addOnSpatializerStateChangedListener({ it.run() }, listener)
+        spatializer.addOnSpatializerStateChangedListener(callbackExecutor, listener)
     }
 
     fun isEnabled(): Boolean = spatializer.isEnabled

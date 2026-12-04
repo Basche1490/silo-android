@@ -15,8 +15,20 @@ import kotlinx.serialization.json.JsonPrimitive
 data class MediaItemUserState(
     val played: Boolean = false,
     @SerialName("is_favorite") val isFavorite: Boolean = false,
-    @SerialName("in_watchlist") val inWatchlist: Boolean = false
-)
+    @SerialName("in_watchlist") val inWatchlist: Boolean = false,
+    /** Episodes the profile has watched; the v2 catalog sends it only for a series or season the profile has not finished. */
+    @SerialName("watched_count") val watchedCount: Int? = null,
+    /** Available episodes the profile has not watched; sent only with [watchedCount]. */
+    @SerialName("unplayed_count") val unplayedCount: Int? = null,
+) {
+    /**
+     * This state optimistically marked watched or unwatched. Both episode
+     * counts go to zero, so a stale "N left" never shows beside the new state
+     * until the server's next answer brings real counts.
+     */
+    fun withPlayed(played: Boolean): MediaItemUserState =
+        copy(played = played, watchedCount = 0, unplayedCount = 0)
+}
 
 /**
  * Tech-level overlay summary derived server-side from the best-ranked file
@@ -42,7 +54,7 @@ data class OverlaySummary(
 
 /** A watched mutation clears resume progress, including optimistic unwatched resets. */
 fun BrowseItem.withWatched(watched: Boolean): BrowseItem = copy(
-    userState = (userState ?: MediaItemUserState()).copy(played = watched),
+    userState = (userState ?: MediaItemUserState()).withPlayed(watched),
     positionSeconds = 0.0,
 )
 
@@ -87,6 +99,9 @@ data class BrowseItem(
     @SerialName("series_title") val seriesTitle: String? = null,
     @SerialName("season_number") val seasonNumber: Int? = null,
     @SerialName("episode_number") val episodeNumber: Int? = null,
+    /** The series' episode labels: "air_date" when its numbers are synthetic (sports); absent shows numbers. */
+    @SerialName("episode_labels") val episodeLabels: String? = null,
+    @SerialName("air_date") val airDate: String? = null,
     @SerialName("item_source") val itemSource: String? = null,
     @SerialName("position_seconds") val positionSeconds: Double? = null,
     @SerialName("duration_seconds") val durationSeconds: Double? = null,
@@ -95,7 +110,7 @@ data class BrowseItem(
     @SerialName("pending_translation_language") val pendingTranslationLanguage: String? = null,
     /** Localized fields ("overview", "tagline") whose text was machine-translated by AI. */
     @SerialName("machine_translated_fields") val machineTranslatedFields: List<String> = emptyList(),
-    /** The box set a [BOX_SET_TYPE] card of a `group=box_set` browse stands for. */
+    /** The box set a [BOX_SET_TYPE] search card stands for. */
     @SerialName("box_set") val boxSet: CatalogBoxSet? = null,
 )
 
@@ -117,6 +132,8 @@ data class CatalogResponse(
     @SerialName("effective_sort") val effectiveSort: CatalogEffectiveSort? = null,
     @Transient val continuation: CatalogContinuationV2? = null,
     @Transient val searchDiagnostics: CatalogSearchDiagnosticsV2? = null,
+    /** Opaque seed for later `seek` reads of the same list; never persisted. */
+    @Transient val windowCursor: String? = null,
 )
 
 @Serializable
@@ -249,6 +266,8 @@ data class ItemDetail(
     @SerialName("episode_number") val episodeNumber: Int? = null,
     @SerialName("episode_count") val episodeCount: Int? = null,
     @SerialName("air_date") val airDate: String? = null,
+    /** The series' episode labels: "air_date" when its numbers are synthetic (sports); absent shows numbers. */
+    @SerialName("episode_labels") val episodeLabels: String? = null,
     @SerialName("is_specials") val isSpecials: Boolean? = null,
     @SerialName("user_data") val userData: LeafItemUserData? = null,
     /** The current user's personal star rating (1-5), when set. */
@@ -554,27 +573,34 @@ fun Season.isSpecialsForDisplay(): Boolean =
 
 fun List<Season>.sortedForDisplay(): List<Season> =
     sortedWith(
-        // Match tvOS: numbered seasons first, Specials last.
-        compareBy<Season> { it.isSpecialsForDisplay() }
+        // Specials are season zero: list them first, then numbered seasons
+        // ascending, matching the server, web and the other Silo clients.
+        compareByDescending<Season> { it.isSpecialsForDisplay() }
             .thenBy { it.seasonNumber }
             .thenBy { it.title.orEmpty() }
             .thenBy { it.contentId },
     )
 
 private fun List<Season>.selectedSeasonForDisplay(preferredSeasonNumber: Int?): Season? {
-    return preferredSeasonNumber
+    preferredSeasonNumber
         ?.let { preferred -> firstOrNull { it.seasonNumber == preferred } }
-        // Open the Show overview while preloading the viewer's actual browse
-        // target: Continue Watching first, then a partially watched season,
-        // then the first not-yet-complete season. This lets the first Down land
-        // on e.g. Season 3 Episode 1 exactly as tvOS does.
-        ?: firstOrNull { (it.userData?.inProgressCount ?: 0) > 0 }
-        ?: firstOrNull { season ->
+        ?.let { return it }
+    // Specials are listed first but don't open a series on their own: each
+    // tier below tries numbered seasons before Specials, so Specials are picked
+    // only when no numbered season matches that tier.
+    val (specials, numbered) = partition { it.isSpecialsForDisplay() }
+    val candidates = numbered + specials
+    // Open the series overview while preloading the viewer's actual browse
+    // target: Continue Watching first, then a partially watched season,
+    // then the first not-yet-complete season. This lets the first Down land
+    // on e.g. Season 3 Episode 1 exactly as tvOS does.
+    return candidates.firstOrNull { (it.userData?.inProgressCount ?: 0) > 0 }
+        ?: candidates.firstOrNull { season ->
             val watched = season.userData?.watchedCount ?: 0
             watched > 0 && watched < season.episodeCount
         }
-        ?: firstOrNull { it.userData?.played != true }
-        ?: firstOrNull()
+        ?: candidates.firstOrNull { it.userData?.played != true }
+        ?: candidates.firstOrNull()
 }
 
 fun List<Season>.initialSeasonForDisplay(preferredSeasonNumber: Int?): Season? =
@@ -653,8 +679,20 @@ data class LeafItemUserData(
     @SerialName("last_file_id") val lastFileId: Int? = null,
     @SerialName("last_resolution") val lastResolution: String? = null,
     @SerialName("last_hdr") val lastHdr: Boolean? = null,
-    @SerialName("last_codec_video") val lastCodecVideo: String? = null
+    @SerialName("last_codec_video") val lastCodecVideo: String? = null,
+    /** The edition the profile last played; the detail page opens on it. */
+    @SerialName("last_edition_key") val lastEditionKey: String? = null,
 )
+
+/**
+ * This history with [fileId] as the last-played file. A different file drops
+ * [LeafItemUserData.lastEditionKey], which named the old file's edition, so
+ * the new file's edition opens the detail page until the server catches up.
+ */
+fun LeafItemUserData.withLastPlayedFile(fileId: Int?): LeafItemUserData = when (fileId) {
+    null, lastFileId -> this
+    else -> copy(lastFileId = fileId, lastEditionKey = null)
+}
 
 @Serializable
 data class SeasonUserData(
@@ -684,6 +722,9 @@ data class WatchDetail(
     @SerialName("series_title") val seriesTitle: String? = null,
     @SerialName("season_number") val seasonNumber: Int? = null,
     @SerialName("episode_number") val episodeNumber: Int? = null,
+    /** The series' `episode_labels` for an episode; "air_date" (sports) labels it by [airDate]. */
+    @SerialName("episode_labels") val episodeLabels: String? = null,
+    @SerialName("air_date") val airDate: String? = null,
     @SerialName("effective_subtitle_language") val effectiveSubtitleLanguage: String? = null,
     @SerialName("effective_subtitle_mode") val effectiveSubtitleMode: String? = null,
     @SerialName("effective_show_forced_subtitles") val effectiveShowForcedSubtitles: Boolean? = null,

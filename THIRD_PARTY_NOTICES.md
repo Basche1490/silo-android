@@ -22,9 +22,22 @@ The Dolby Vision bridge AAR is built from the `dolby_vision` crate in [`quietvoi
 
 `android-shared/src/androidMain/res/drawable/tmdb_logo.xml` is TMDB's approved "alt short" logo from <https://www.themoviedb.org/about/logos-attribution>, converted to a VectorDrawable without changing its shape or colours. It is a trademark of TMDB and is not covered by this repository's license. Silo shows it next to TMDB scores; keep it unmodified and less prominent than Silo's own branding.
 
+## Lucide Icons
+
+The card-overlay glyphs in `android-shared/src/androidMain/kotlin/org/siloserver/silo/common/overlays/OverlayIconMapping.kt` and the watched check in `CardWatchStatusBadge.kt` are drawn from [Lucide](https://lucide.dev) icon data (lucide-react 0.576.0), distributed under the ISC license; portions derived from Feather are under the MIT license. Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2026.
+
 ## Fonts
 
 The phone and TV apps bundle [Inter](https://github.com/rsms/inter) (`res/font/inter_*`, including Inter Tight) and [Outfit](https://github.com/Outfitio/Outfit-Fonts) (`res/font/outfit_*.ttf`). Both are distributed under the SIL Open Font License 1.1.
+
+Arabic subtitles use Noto Sans Arabic UI 2.011 and Noto Naskh Arabic UI 2.017 from [notofonts/arabic](https://github.com/notofonts/arabic) (`android-shared/src/androidMain/res/font/noto_*_arabic_subtitle.ttf`), Copyright 2022 The Noto Project Authors, distributed under the SIL Open Font License 1.1, whose full text ships in both apps as `android-shared/src/androidMain/res/raw/noto_arabic_license.txt`. Each file is the release's unhinted Regular TTF, subset with fontTools to the Arabic code points the subtitles draw in that face, keeping the fonts' copyright and license name records:
+
+```sh
+pyftsubset <font> --unicodes=U+0600-06FF,U+0750-077F,U+0870-088E,U+0890-0891,U+0897-08E1,U+08E3-08FF,U+200C-200E,U+204F,U+2E41,U+FB50-FDFF,U+FE70-FE74,U+FE76-FEFC \
+  --layout-features='*' --name-IDs='*' --name-languages='*' --output-file=<name>.ttf
+```
+
+The subsets then have their line metrics set to the Android system generics' (hhea and OS/2 typo ascender 928, descender −244, line gap 0) and their `head` bounds to yMax 1056, yMin −271 (saved without recalculating bounds), so an Arabic subtitle keeps the line height it had when the system's Arabic font drew it.
 
 ## Gradle Wrapper
 

@@ -165,15 +165,18 @@ fun TvExternalPlayerScreen(
             )
 
             is ZidooHandoffState.Finished -> current.upNext?.let { next ->
+                // A pause or seek during the episode was someone watching: it
+                // resets the "still watching?" count, as in Silo's own player.
+                val streak = if (current.viewerActive) 0 else autoAdvanceCount
                 UpNextCard(
                     next = next,
-                    autoAdvanceCount = autoAdvanceCount,
+                    autoAdvanceCount = streak,
                     playerSettings = playerSettings,
                     externalSettings = externalSettings,
                     onPlay = { automatic ->
                         // Play Now is someone watching: it resets the
                         // "still watching?" count, as in Silo's own player.
-                        val count = if (automatic) autoAdvanceCount + 1 else 0
+                        val count = if (automatic) streak + 1 else 0
                         if (next.shuffle != null) {
                             // The server moves the shuffle on and names what plays.
                             coordinator.playNextShufflePick(runId) { target ->
