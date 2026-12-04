@@ -121,14 +121,6 @@ class MainTvActivity : ComponentActivity() {
         const val DEEP_LINK_TAG = "SiloDeepLink"
     }
 
-    // [zidoo-fork] Zidoo players report a low screen density, which shrinks the
-    // whole interface; lay it out at Android TV's standard size instead.
-    override fun attachBaseContext(newBase: android.content.Context) {
-        super.attachBaseContext(newBase)
-        org.siloserver.silo.tv.ui.screens.player.external.TvInterfaceScale.overrideConfiguration(newBase)
-            ?.let(::applyOverrideConfiguration)
-    }
-
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         // "Keys do nothing" with no other SiloTvFocus lines afterwards means
@@ -322,6 +314,10 @@ class MainTvActivity : ComponentActivity() {
     // its stand-in on every version (D64).
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocales.wrap(newBase))
+        // [zidoo-fork] Zidoo players report a low screen density, which shrinks the
+        // whole interface; lay it out at Android TV's standard size instead.
+        org.siloserver.silo.tv.ui.screens.player.external.TvInterfaceScale.overrideConfiguration(baseContext)
+            ?.let(::applyOverrideConfiguration)
     }
 
     // `locale|layoutDirection` are handled in place, so a language chosen in

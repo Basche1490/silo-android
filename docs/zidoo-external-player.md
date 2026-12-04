@@ -233,7 +233,7 @@ Edits to Silo's own files, each marked `[zidoo-fork]` (`git grep "\[zidoo-fork\]
 
 | File | Change |
 | --- | --- |
-| `androidTvApp/.../tv/MainTvActivity.kt` | `attachBaseContext` applies `TvInterfaceScale.overrideConfiguration(...)` |
+| `androidTvApp/.../tv/MainTvActivity.kt` | Silo's `attachBaseContext` also applies `TvInterfaceScale.overrideConfiguration(baseContext)`, after Silo's app-language wrapper |
 | `androidTvApp/src/androidMain/AndroidManifest.xml` | `<queries>` for PlexToZidoo; the foreground service |
 | `androidTvApp/.../tv/di/AndroidTvModule.kt` | `includes(externalPlayerTvModule)`; `isCasting = ZidooHandoffCoordinator::isHandingOffNow` on the profile tracker, so Zidoo playback counts as using the profile |
 | `android-shared/.../common/di/PlayerInfraModule.kt` | `bufferingQualityMode = { ZidooSessionStart.bufferingQualityMode { ... } }` on the video session manager, so a hand-off's start ignores learned bandwidth limits and every other start keeps the profile's setting |

@@ -17,8 +17,8 @@ import org.siloserver.silo.common.player.external.ExternalPlayerSettings
  * app that trusts the density, Silo included, draws everything smaller. The
  * TV activity applies [overrideConfiguration] as it attaches, which sets the
  * density (and the screen size in dp that goes with it) back to the standard,
- * so Silo looks as it does on any other Android TV. Text size, and every
- * other setting, keeps the system's value.
+ * so Silo looks as it does on any other Android TV. Text size, Silo's app
+ * language and every other setting keep their values.
  *
  * Nothing changes on a box that already reports the standard density or a
  * higher one, or when Settings → External Player → Fit Interface to TV is off.
@@ -41,6 +41,9 @@ object TvInterfaceScale {
         return Configuration().apply {
             // A fresh Configuration says 1.0; zero leaves the user's text size alone.
             fontScale = 0f
+            // [base] may carry Silo's app language (AppLocales.wrap). An activity's
+            // override does not build on its base context's override, so repeat it.
+            setLocales(base.resources.configuration.locales)
             densityDpi = target.densityDpi
             screenWidthDp = target.widthDp
             screenHeightDp = target.heightDp

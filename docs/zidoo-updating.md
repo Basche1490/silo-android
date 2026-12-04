@@ -200,17 +200,22 @@ and inside `<application>`, with the other services:
 ```
 
 **`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/MainTvActivity.kt`**,
-inside `class MainTvActivity`:
+inside Silo's own `attachBaseContext`, after its `super.attachBaseContext(AppLocales.wrap(newBase))`:
 
 ```kotlin
 // [zidoo-fork] Zidoo players report a low screen density, which shrinks the
 // whole interface; lay it out at Android TV's standard size instead.
-override fun attachBaseContext(newBase: android.content.Context) {
-    super.attachBaseContext(newBase)
-    org.siloserver.silo.tv.ui.screens.player.external.TvInterfaceScale.overrideConfiguration(newBase)
-        ?.let(::applyOverrideConfiguration)
-}
+org.siloserver.silo.tv.ui.screens.player.external.TvInterfaceScale.overrideConfiguration(baseContext)
+    ?.let(::applyOverrideConfiguration)
 ```
+
+Until December 2026 the fork added its own `attachBaseContext`. Silo then
+added one for its app language, and two overrides don't compile, so the
+fork's lines now go inside Silo's. They read `baseContext`, the context
+Silo's language wrapper made, and `TvInterfaceScale` repeats that context's
+language in its override, because an activity's override does not build on
+its base context's override (on Android 11 the language would otherwise be
+lost).
 
 **`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/di/AndroidTvModule.kt`**,
 inside `val androidTvModule = module { … }`:
