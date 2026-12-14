@@ -801,6 +801,15 @@ fun TvAppNavigation(
                     currentSubtitleTrackIndex = entry.arguments
                         ?.getString(TvRoute.Player.ARG_SUBTITLE_TRACK_INDEX)
                         ?.toIntOrNull(),
+                    currentStartPosition = VideoPlayerRouteArgs.parseResumePosition(
+                        entry.arguments?.getString(
+                            if (route == TvRoute.AudiobookPlayer.ROUTE) {
+                                TvRoute.AudiobookPlayer.ARG_START_POSITION
+                            } else {
+                                TvRoute.Player.ARG_RESUME_POSITION
+                            },
+                        ),
+                    ),
                     itemType = itemType,
                     contentId = contentId,
                     requested = checkNotNull(playbackArgs),
@@ -843,7 +852,8 @@ fun TvAppNavigation(
                             itemType = itemType,
                             contentId = contentId,
                             fileId = requested.fileId,
-                            resumePositionSeconds = null,
+                            // Null lets saved progress decide; 0.0 is Start Over.
+                            resumePositionSeconds = requested.startPositionSeconds,
                             audioTrackIndex = requested.audioTrackIndex,
                             subtitleTrackIndex = requested.subtitleTrackIndex,
                             quality = requested.quality,
