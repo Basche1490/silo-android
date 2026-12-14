@@ -227,6 +227,7 @@ New files (no clash possible):
 | Screen behind the Zidoo player | `androidTvApp/.../player/external/TvExternalPlayerScreen.kt` |
 | Route switch, settings group, wiring | `androidTvApp/.../player/external/TvExternalPlayerRoute.kt`, `TvExternalPlayerSettingsGroup.kt`, `ExternalPlayerTvModule.kt`, `PlexToZidooAvailability.kt` |
 | Build and release workflow, debug key | `.github/workflows/zidoo-tv-apk.yml`, `.github/zidoo-debug.keystore` |
+| Launcher links that name their server and profile | `androidTvApp/.../tv/profiles/TvLinkAccount.kt`, test `TvLinkAccountTest.kt` |
 | How to bring in Silo updates | `docs/zidoo-updating.md` |
 
 Edits to Silo's own files, each marked `[zidoo-fork]` (`git grep "\[zidoo-fork\]"`):
@@ -239,6 +240,8 @@ Edits to Silo's own files, each marked `[zidoo-fork]` (`git grep "\[zidoo-fork\]
 | `android-shared/.../common/di/PlayerInfraModule.kt` | `bufferingQualityMode = { ZidooSessionStart.bufferingQualityMode { ... } }` on the video session manager, so a hand-off's start ignores learned bandwidth limits and every other start keeps the profile's setting |
 | `androidTvApp/.../tv/ui/navigation/TvAppNavigation.kt` | `handOffToZidooIfEnabled(...)` in the `TvRoute.Player` destination, just before Silo's player is composed; its `onPlayNext` opens the next episode's or shuffle pick's `TvRoute.Player` (with the shuffle id) in place of this one |
 | `androidTvApp/.../tv/ui/screens/settings/TvSettingsScreen.kt` | `item { TvExternalPlayerSettingsGroup() }` |
+| `androidTvApp/.../tv/ui/navigation/TvAppNavigation.kt` | [Launcher links](#launcher-links): the deep-link collector opens the account a link names before the title, and passes Play from Start to the player |
+| `androidTvApp/.../tv/ui/navigation/TvAudiobookRouting.kt` | Play from Start: `startFromBeginning=true` on `silo://play` links |
 
 ## How it works
 
@@ -280,6 +283,28 @@ closes. While the episode plays, Silo looks up the next one the way its own
 player does, so Up Next is ready when the Zidoo player closes; choosing it
 opens a new hand-off. A foreground service keeps Silo's process alive in the meantime,
 because Zidoo firmware only lets a couple of apps stay in the background.
+
+## Launcher links
+
+SJF Launcher, the owner's home screen, opens titles with `silo://item/{id}`
+and `silo://play/{id}?type=` links, as Android TV's Watch Next row does. The
+fork reads three more things on them:
+
+- `startFromBeginning=true` on a play link plays from 0:00, as Start Over
+  does, instead of resuming.
+- `server=<deployment id>` (from `GET /api/v2/system/identity`),
+  `serverUrl=<address>` and `profile=<profile id>` say which server and
+  profile the title is on, because the launcher can show titles from several
+  servers. Silo finds the saved server by its identity, or by address when
+  none is recorded, and opens the account there that lists the profile. A
+  profile opens straight away if the account already holds it or it has no
+  PIN; otherwise Silo shows the profile picker, says the profile needs its
+  PIN, and opens the title once one is chosen. With no signed-in account on
+  that server, Silo says so and drops the link. During a Watch Party, or while
+  the TV plays for another device, a link for another account is dropped.
+
+Stock Silo ignores all of these: it resumes, and opens the title on the
+account in use.
 
 ## Known limits
 

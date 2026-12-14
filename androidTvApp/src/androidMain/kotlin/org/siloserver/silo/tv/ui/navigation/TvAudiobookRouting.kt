@@ -1,7 +1,7 @@
 package org.siloserver.silo.tv.ui.navigation
 
 import org.siloserver.silo.model.catalog.isAudiobookItemType
-import org.siloserver.silo.model.playback.isExplicitStartOver
+import org.siloserver.silo.model.playback.isExplicitStartOver // [zidoo-fork]
 import org.siloserver.silo.common.player.video.VideoPlayerRouteArgs
 
 /**
@@ -89,12 +89,12 @@ internal data class TvPlaybackDeepLinkArgs(
     val audioTrackIndex: Int? = null,
     val subtitleTrackIndex: Int? = null,
     /**
-     * `startFromBeginning=true`: play from 0 and ignore saved progress, as Start
-     * Over does (the 0.0 start override, see [isExplicitStartOver]).
+     * [zidoo-fork] `startFromBeginning=true`: play from 0 and ignore saved
+     * progress, as Start Over does (the 0.0 start override, see [isExplicitStartOver]).
      */
     val startFromBeginning: Boolean = false,
 ) {
-    /** The player's start override: 0.0 for Start Over, else saved progress decides. */
+    /** [zidoo-fork] The player's start override: 0.0 for Start Over, else saved progress decides. */
     val startPositionSeconds: Double? get() = if (startFromBeginning) 0.0 else null
 }
 
@@ -105,12 +105,12 @@ internal fun parseTvPlaybackDeepLinkArgs(
     quality = VideoPlayerRouteArgs.normalizeQuality(queryParameter(VideoPlayerRouteArgs.QUALITY)),
     audioTrackIndex = queryParameter("audioTrackIndex")?.toIntOrNull()?.takeIf { it >= 0 },
     subtitleTrackIndex = queryParameter("subtitleTrackIndex")?.toIntOrNull()?.takeIf { it >= -1 },
-    startFromBeginning = queryParameter(START_FROM_BEGINNING)
+    startFromBeginning = queryParameter(START_FROM_BEGINNING) // [zidoo-fork]
         ?.trim()
         ?.let { it == "1" || it.equals("true", ignoreCase = true) } == true,
 )
 
-private const val START_FROM_BEGINNING = "startFromBeginning"
+private const val START_FROM_BEGINNING = "startFromBeginning" // [zidoo-fork]
 
 /**
  * Whether the current player entry represents this exact app-owned play link.
@@ -127,14 +127,14 @@ internal fun tvPlaybackDeepLinkArrived(
     currentQuality: String?,
     currentAudioTrackIndex: Int?,
     currentSubtitleTrackIndex: Int?,
-    /** The player entry's start override (video resumePosition, audiobook startPosition). */
+    /** [zidoo-fork] The player entry's start override (video resumePosition, audiobook startPosition). */
     currentStartPosition: Double?,
     itemType: String?,
     contentId: String,
     requested: TvPlaybackDeepLinkArgs,
 ): Boolean {
     if (currentContentId != contentId) return false
-    // A Start Over link is a different request from a resume of the same title.
+    // [zidoo-fork] A Start Over link is a different request from a resume of the same title.
     if (isExplicitStartOver(currentStartPosition) != requested.startFromBeginning) return false
     if (isAudiobookItemType(itemType)) {
         return currentRoute == TvRoute.AudiobookPlayer.ROUTE &&

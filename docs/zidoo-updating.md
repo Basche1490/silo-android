@@ -171,6 +171,7 @@ them all.
 | Their unit tests | `android-shared/src/androidUnitTest/kotlin/org/siloserver/silo/common/player/external/` |
 | Hand-off, foreground service, screens, Up Next, settings group, interface scale, wiring | `androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/screens/player/external/` |
 | Build and release workflow, signing key | `.github/workflows/zidoo-tv-apk.yml`, `.github/zidoo-debug.keystore` |
+| Launcher links that name their server and profile, and its test | `androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/profiles/TvLinkAccount.kt`, `androidTvApp/src/androidUnitTest/kotlin/org/siloserver/silo/tv/profiles/TvLinkAccountTest.kt` |
 | Documentation | `docs/zidoo-external-player.md`, `docs/zidoo-updating.md` |
 
 ### Edits to Silo's own files
@@ -265,6 +266,35 @@ pick's `TvRoute.Player`, passing the shuffle id on (`onPlayNext`).
 If a merge removed it, copy it back from the fork's version before the merge:
 during a merge, `git show HEAD:androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/navigation/TvAppNavigation.kt`
 prints it, and on GitHub the file's **History** shows it.
+
+The same file also takes links from SJF Launcher, the owner's home-screen
+launcher (see [Launcher links](zidoo-external-player.md#launcher-links)):
+
+- five imports from `org.siloserver.silo.tv.profiles` (`TvLinkAccountStep`,
+  `openTvLinkAccount`, `parseTvLinkTarget`, `tvLinkAccountStep`,
+  `tvLinkServerIds`), each marked `// [zidoo-fork]`;
+- near the top of `TvAppNavigation`, after `playbackLifecycle`, a block
+  between `// [zidoo-fork]` and `// [zidoo-fork] end` that injects
+  `ServerIdentityRepository` as `serverIdentities` and reads `LocalContext`
+  as `deepLinkContext`;
+- in the Watch Next deep-link `LaunchedEffect`, `var askedProfileFor: Uri? = null`
+  after `var attempts = 0`, and, right after `contentId` is read and before
+  Silo's Watch Party check, a block between `// [zidoo-fork]` and
+  `// [zidoo-fork] end` that opens the link's account through
+  `tvLinkAccountStep` and `openTvLinkAccount`, then lands on Main (or the
+  profile picker) with the link still queued;
+- for Play from Start, `currentStartPosition = …` in the
+  `tvPlaybackDeepLinkArrived(` call and
+  `resumePositionSeconds = requested.startPositionSeconds` in the
+  `tvPlayDestinationFor(` call, each under a `// [zidoo-fork]` comment.
+
+**`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/navigation/TvAudiobookRouting.kt`**,
+for Play from Start: the `isExplicitStartOver` import, `startFromBeginning`
+and `startPositionSeconds` on `TvPlaybackDeepLinkArgs`, its parse in
+`parseTvPlaybackDeepLinkArgs` with the `START_FROM_BEGINNING` constant, and
+the `currentStartPosition` parameter and start-over check in
+`tvPlaybackDeepLinkArrived`. Each line is marked `[zidoo-fork]`; the unit
+tests at the end of `TvAudiobookRoutingTest.kt` cover them.
 
 **`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/screens/settings/TvSettingsScreen.kt`**,
 one import:
@@ -427,6 +457,11 @@ not undo them; the unit tests named in brackets guard the ones they can.
 - **Resume lands on the resume point.** The Zidoo player can start a large
   file at 0:00; the monitor moves it to the resume point and saves nothing
   short of it (`ZidooPlaybackMonitorTest`).
+- **Launcher links open on their own server.** A `silo://` link with
+  `server=` opens the account on that server that lists the link's
+  `profile=`, before the title opens, and a link without it opens on the
+  account in use (`TvLinkAccountTest`). `startFromBeginning=true` plays from
+  0:00 (`TvAudiobookRoutingTest`).
 
 ### Testing without the Android SDK
 

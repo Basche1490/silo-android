@@ -37,6 +37,11 @@ import org.siloserver.silo.tv.ui.screens.player.external.ZidooHandoffArgs // [zi
 import org.siloserver.silo.tv.ui.screens.player.external.handOffToZidooIfEnabled // [zidoo-fork]
 import org.siloserver.silo.network.ServerRegistry
 import org.siloserver.silo.tv.profiles.noAccountOpenButAnotherSignedIn
+import org.siloserver.silo.tv.profiles.TvLinkAccountStep // [zidoo-fork]
+import org.siloserver.silo.tv.profiles.openTvLinkAccount // [zidoo-fork]
+import org.siloserver.silo.tv.profiles.parseTvLinkTarget // [zidoo-fork]
+import org.siloserver.silo.tv.profiles.tvLinkAccountStep // [zidoo-fork]
+import org.siloserver.silo.tv.profiles.tvLinkServerIds // [zidoo-fork]
 import org.siloserver.silo.tv.profiles.onlyOpenTileIsActive
 import org.siloserver.silo.network.TokenManager
 import org.siloserver.silo.repository.ProfilePromptAction
@@ -552,6 +557,10 @@ fun TvAppNavigation(
     val remotePlaybackIdentityManager: RemotePlaybackIdentityManager = koinInject()
     val tvSignOut: TvSignOut = koinInject()
     val playbackLifecycle: PlaybackSessionLifecycle = koinInject()
+    // [zidoo-fork] Launcher links that name their server (see parseTvLinkTarget).
+    val serverIdentities: org.siloserver.silo.repository.ServerIdentityRepository = koinInject()
+    val deepLinkContext = androidx.compose.ui.platform.LocalContext.current
+    // [zidoo-fork] end
     /** The profile menu's Add Profile in progress; a second press waits for it. */
     val addProfileJob = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
@@ -709,6 +718,9 @@ fun TvAppNavigation(
         // looping forever.
         var attemptUri: Uri? = null
         var attempts = 0
+        // [zidoo-fork] The link whose profile the picker was asked to choose:
+        // the choice made there stands, so the link does not ask again.
+        var askedProfileFor: Uri? = null
         kotlinx.coroutines.flow.combine(
             pendingDeepLink,
             navController.currentBackStackEntryFlow,
@@ -768,6 +780,77 @@ fun TvAppNavigation(
                 pendingDeepLink.value = null
                 return@collect
             }
+            // [zidoo-fork] A launcher showing several servers names the link's
+            // server and profile (see [parseTvLinkTarget]): open that account
+            // first, then land on Home with the link still queued, so it opens
+            // over the right account's screens.
+            val linkTarget = if (uri.host == "item" || uri.host == "play") {
+                parseTvLinkTarget(uri::getQueryParameter)
+            } else {
+                null
+            }
+            if (linkTarget != null) {
+                val step = tvLinkAccountStep(
+                    target = linkTarget,
+                    serverIds = tvLinkServerIds(linkTarget, serverRegistry.entries.value, serverIdentities),
+                    accounts = serverRegistry.accounts.value,
+                    activeAccountId = serverRegistry.activeAccountId.value,
+                    currentProfileId = tokenManager.getProfileId(),
+                    profileChosen = askedProfileFor == uri,
+                )
+                when (step) {
+                    TvLinkAccountStep.Ready -> Unit
+                    is TvLinkAccountStep.NoAccount -> {
+                        Log.w(MainTvActivity.DEEP_LINK_TAG, "deep link dropped: no account on its server")
+                        Toast.makeText(
+                            deepLinkContext,
+                            if (step.expired) CommonR.string.error_session_expired else CommonR.string.error_account_required,
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        pendingDeepLink.value = null
+                        return@collect
+                    }
+                    TvLinkAccountStep.Declined -> {
+                        Log.i(MainTvActivity.DEEP_LINK_TAG, "deep link dropped: another account was chosen")
+                        pendingDeepLink.value = null
+                        return@collect
+                    }
+                    is TvLinkAccountStep.Switch -> {
+                        // A Watch Party or a remote-playback identity owns the
+                        // session: it is not this link's to change.
+                        val opened = watchPartyRepository.roomSnapshot.value == null &&
+                            !tokenManager.hasTemporaryScope() &&
+                            openTvLinkAccount(
+                                step = step,
+                                registry = serverRegistry,
+                                tokenManager = tokenManager,
+                                authRepository = authRepository,
+                                profileRepository = profileRepository,
+                                profileReset = activeProfileReset,
+                                watchNextSeeder = watchNextSeeder,
+                            )
+                        if (!opened) {
+                            Log.w(MainTvActivity.DEEP_LINK_TAG, "deep link dropped: couldn't open its account")
+                            pendingDeepLink.value = null
+                            return@collect
+                        }
+                        if (step.ask) {
+                            askedProfileFor = uri
+                            Toast.makeText(
+                                deepLinkContext,
+                                CommonR.string.error_profile_verification_required,
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                        navController.navigate(if (step.ask) TvRoute.ProfileSelection.route else TvRoute.Main.route) {
+                            popUpTo(0) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                        return@collect
+                    }
+                }
+            }
+            // [zidoo-fork] end
             // D5: a launcher play link while this TV is in a Watch Party opens
             // the title's page instead, where Play asks to leave the party
             // first. Playing it outright would hide the departure.
@@ -801,6 +884,7 @@ fun TvAppNavigation(
                     currentSubtitleTrackIndex = entry.arguments
                         ?.getString(TvRoute.Player.ARG_SUBTITLE_TRACK_INDEX)
                         ?.toIntOrNull(),
+                    // [zidoo-fork] Play from Start: a start-over link is its own request.
                     currentStartPosition = VideoPlayerRouteArgs.parseResumePosition(
                         entry.arguments?.getString(
                             if (route == TvRoute.AudiobookPlayer.ROUTE) {
@@ -852,7 +936,7 @@ fun TvAppNavigation(
                             itemType = itemType,
                             contentId = contentId,
                             fileId = requested.fileId,
-                            // Null lets saved progress decide; 0.0 is Start Over.
+                            // [zidoo-fork] Null lets saved progress decide; 0.0 is Start Over.
                             resumePositionSeconds = requested.startPositionSeconds,
                             audioTrackIndex = requested.audioTrackIndex,
                             subtitleTrackIndex = requested.subtitleTrackIndex,
