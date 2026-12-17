@@ -17,6 +17,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.siloserver.silo.network.ApiResult
 import org.siloserver.silo.playback.ShuffleNextPick
 import org.siloserver.silo.playback.ShufflePlayback
+import org.siloserver.silo.playback.ShuffleScopeLabel
 import org.siloserver.silo.playback.nextEpisodeAfter
 import org.siloserver.silo.repository.CatalogRepository
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.siloserver.silo.common.i18n.text
+import org.siloserver.silo.common.ui.seasonLabel
 import org.siloserver.silo.common.player.PlaybackServerEnd
 import org.siloserver.silo.common.player.PlaybackSessionLifecycle
 import org.siloserver.silo.common.player.PlaybackSessionManager
@@ -864,7 +866,7 @@ class ZidooHandoffCoordinator(
     private fun TimeRange.toSkipRange() = SkipRange(startSeconds = start, endSeconds = end)
 
     /** A shuffle pick as Up Next names it: "Series · S01E02 · Title" for an episode, the title for a film. */
-    private fun ShuffleNextPick.toUpNext(scopeLabel: String?): ZidooHandoffState.UpNextEpisode {
+    private fun ShuffleNextPick.toUpNext(scopeLabel: ShuffleScopeLabel?): ZidooHandoffState.UpNextEpisode {
         val label = if (isEpisode) {
             listOfNotNull(
                 seriesTitle?.takeIf { it.isNotBlank() },
@@ -874,7 +876,9 @@ class ZidooHandoffCoordinator(
         } else {
             title
         }
-        return ZidooHandoffState.UpNextEpisode(contentId, label, ZidooHandoffState.UpNextShuffle(scopeLabel))
+        // Silo keeps the season number until the label is shown, so it can be put in the viewer's language.
+        val scope = scopeLabel?.text(appContext.resources::seasonLabel)
+        return ZidooHandoffState.UpNextEpisode(contentId, label, ZidooHandoffState.UpNextShuffle(scope))
     }
 
     companion object {
