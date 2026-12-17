@@ -382,7 +382,8 @@ are the dependencies to check:
   and `airDate` (sports show an air date instead of S01E02).
 - **Shuffle:** `ShuffleFeatureStore.playback`, and `ShufflePlayback`'s
   `refresh`, `nextPickAfter`, `advance`, `pickAnother`, `stopInBackground`,
-  `exhausted` and `scopeLabel`. The shuffle Up Next follows Silo's own
+  `exhausted` and `scopeLabel` (a `ShuffleScopeLabel` since December 2026; the
+  coordinator turns it into text with `seasonLabel`). The shuffle Up Next follows Silo's own
   (`TvPlayerViewModel`'s `advanceShuffle`, `pickAnotherShuffle` and
   `stopShuffling`); if Silo changes how a shuffle moves on, follow it.
 - **Profiles:** `ProfileAwayTracker`'s `isCasting` parameter and
