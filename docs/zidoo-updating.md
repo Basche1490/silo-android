@@ -248,6 +248,25 @@ If Silo changes that value, keep Silo's new one inside the braces. Until
 December 2026 this edit sat on the audiobook session manager in
 `AndroidTvModule.kt`, where it never reached a video start.
 
+**`shared/src/androidMain/kotlin/org/siloserver/silo/network/SecureSharedPrefs.kt`**,
+in `createSecureSharedPrefs`, ahead of Silo's own code, which moved into
+`openSecurePrefs`:
+
+```kotlin
+// [zidoo-fork] A lost or corrupt Keystore key ... start signed out.
+repeat(2) { try { return openSecurePrefs(appContext) } catch (_: Exception) { } }
+appContext.deleteSharedPreferences(SECURE_PREFS_NAME)
+// then delete MasterKey.DEFAULT_MASTER_KEY_ALIAS from the AndroidKeyStore
+return openSecurePrefs(appContext)
+```
+
+Without it, a Keystore key that Android lost or corrupted (some TV boxes after
+a firmware update) crashes the app on every launch until its data is cleared.
+With it, the app opens signed out: saved servers and sign-ins are gone and have
+to be added again, and launcher links only match servers that are saved. If
+Silo changes the body of `createSecureSharedPrefs`, keep Silo's new body inside
+`openSecurePrefs` and keep the retry above it.
+
 **`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/navigation/TvAppNavigation.kt`**,
 two imports:
 
