@@ -58,7 +58,7 @@ Open the failed run (**Actions → Zidoo TV APK**) and see which step failed:
 | Failed step | What it means | What to do |
 | --- | --- | --- |
 | **Report a clash with upstream Silo** | Silo changed lines the fork also changed. The run summary lists the files, and an issue opens if the fork has issues turned on. | Resolve the clash (below). |
-| **Run the External Player unit tests** or **Build the TV APK** | The merge worked, but Silo changed code the fork uses, for example renamed a function. | Adapt the fork code. Ask Claude (option A). |
+| **Run the fork's unit tests** or **Build the TV APK** | The merge worked, but Silo changed code the fork uses, for example renamed a function. | Adapt the fork code. Ask Claude (option A). |
 | **Pick the version to stamp** | Silo changed how it tags releases. | Ask Claude to update that step. |
 | **Check the APK is signed…** or **Check the APK's version…** | The APK would not install over the current one, so it was not released. | Ask Claude. Do not change the key. |
 

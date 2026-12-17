@@ -6,7 +6,7 @@ name: Zidoo TV APK
 #   https://github.com/<you>/silo-android/releases/latest/download/silo-tv-zidoo.apk
 #
 # Each run merges Silo-Server/silo-android main into a temporary copy of this
-# branch, runs the External Player tests, builds, and releases. Nothing is
+# branch, runs the fork's unit tests, builds, and releases. Nothing is
 # pushed back to the branch: GitHub does not let a workflow's own token push
 # changes to workflow files, and upstream edits its workflows often. Use the
 # "Sync fork" button to bring the branch itself up to date.
@@ -66,7 +66,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
-      GH_TOKEN: ${{ github.token }}
+      # GH_TOKEN is set only on the steps that run gh. The Gradle steps build
+      # the merged upstream code, which must not see a token that can write to
+      # this repository.
+      #
       # Pin gh to this fork. Without it, gh prefers the "upstream" remote the
       # merge step adds, and would file issues against Silo itself.
       GH_REPO: ${{ github.repository }}
@@ -78,6 +81,8 @@ jobs:
         # days without activity. Enabling the workflow again resets that timer;
         # it changes nothing else. A failure here must not stop the build.
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/zidoo-tv-apk.yml/enable"
 
       - name: Check out sources
@@ -105,6 +110,8 @@ jobs:
 
       - name: Report a clash with upstream Silo
         if: steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           {
             echo "## Upstream Silo changes clash with the Zidoo fork"
@@ -125,6 +132,8 @@ jobs:
 
       - name: Decide whether to build
         id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           fork="$(git rev-parse --short=7 "$GITHUB_SHA")"
           up="${{ steps.merge.outputs.upstream }}"
@@ -182,13 +191,18 @@ jobs:
         if: steps.plan.outputs.skip != 'true'
         uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6
 
-      - name: Run the External Player unit tests
+      - name: Run the fork's unit tests
         if: steps.plan.outputs.skip != 'true'
+        # The External Player tests, and the tests for the launcher-link edits
+        # in the TV navigation. Each --tests applies to the task before it.
         run: |
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
             :android-shared:testDebugUnitTest \
             --tests 'org.siloserver.silo.common.player.external.*' \
+            :androidTvApp:testDebugUnitTest \
+            --tests 'org.siloserver.silo.tv.profiles.TvLinkAccountTest' \
+            --tests 'org.siloserver.silo.tv.ui.navigation.TvAudiobookRoutingTest' \
             --max-workers=2
 
       - name: Build the TV APK
@@ -253,6 +267,8 @@ jobs:
 
       - name: Publish a release
         if: steps.plan.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ steps.plan.outputs.tag }}"
           up="${{ steps.merge.outputs.upstream }}"

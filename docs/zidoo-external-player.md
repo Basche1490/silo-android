@@ -166,7 +166,7 @@ One-time setup on your fork:
 How updates arrive:
 
 - On the 1st of every month the workflow fetches the newest Silo code, merges
-  it into a temporary copy of your branch, runs the External Player tests,
+  it into a temporary copy of your branch, runs the fork's unit tests,
   builds, and publishes a release. A month with no new commits builds nothing.
 - Run it any time from **Actions → Zidoo TV APK → Run workflow**.
 - The workflow never changes your branch. To bring the branch itself up to
