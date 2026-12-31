@@ -5,6 +5,8 @@ import io.ktor.client.plugins.timeout
 import io.ktor.client.request.*
 import io.ktor.client.request.forms.*
 import io.ktor.http.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -18,6 +20,7 @@ data class CurationCapabilities(
     @SerialName("item_metadata_reset") val reset: Boolean = false,
     @SerialName("image_slot_locks") val slotLocks: Boolean = false,
     @SerialName("episode_stills") val stills: Boolean = false,
+    @SerialName("lock_changes") val lockChanges: Boolean = false,
 )
 
 @Serializable
@@ -130,27 +133,37 @@ class MetadataCurationApi(
         return null
     }
 
-    private suspend fun discover(owner: AuthScopeSnapshot, profileId: String): Session? {
+    private suspend fun discover(owner: AuthScopeSnapshot, profileId: String): Session? = coroutineScope {
+        // Both reads use the captured login. Handle account denial first, even
+        // when the profile request fails transiently or is still in flight.
+        val profileList = async { profiles.listProfiles(owner) }
         val account = ownedV2Call<Account, Account>(gate, tokens, owner, block = {
             client.get("/api/v2/account/me") { authScope(owner); requireSiloAuth() }
         }) { it }.value()
         val delegated = account.permissions.orEmpty().contains("metadata_curation")
-        if (!delegated && account.role.wire != "admin") return null
-        val profile = profiles.listProfiles(owner).value().profiles.singleOrNull { it.id == profileId } ?: return null
+        if (!delegated && account.role.wire != "admin") {
+            profileList.cancel()
+            return@coroutineScope null
+        }
+        val profile = profileList.await().value().profiles.singleOrNull { it.id == profileId }
+            ?: return@coroutineScope null
         val admin = account.role.wire == "admin" && profile.isPrimary
-        if (!admin && !delegated) return null
-        val capabilities = if (admin) ownedV2Call<CurationCapabilities, CurationCapabilities>(gate, tokens, owner, block = {
-            client.get("/api/v2/admin/catalog/capabilities") { authScope(owner); requireSiloAuth() }
-        }) { it }.getOrNull() else null
-        return Session(owner, admin, capabilities).takeIf { it.current() }
+        if (!admin && !delegated) return@coroutineScope null
+        Session(owner, admin).takeIf { it.current() }
     }
 
     inner class Session internal constructor(
         val owner: AuthScopeSnapshot,
         val admin: Boolean,
-        val capabilities: CurationCapabilities?,
     ) {
         suspend fun current() = owner.stillOwns(tokens) && !tokens.hasTemporaryScope()
+
+        suspend fun capabilities(): CurationCapabilities? {
+            if (!admin || !current()) return null
+            return ownedV2Call<CurationCapabilities, CurationCapabilities>(gate, tokens, owner, block = {
+                client.get("/api/v2/admin/catalog/capabilities") { authScope(owner); requireSiloAuth() }
+            }) { it }.getOrNull()
+        }
 
         private suspend inline fun <reified T> call(
             path: String,

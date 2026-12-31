@@ -1,5 +1,7 @@
 package org.siloserver.silo.android.ui.screens.libraries
 
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -17,8 +19,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.ViewAgenda
-import androidx.compose.material.icons.filled.AutoAwesomeMotion
+import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -147,15 +148,18 @@ internal fun LibraryScopeSwitch(
 
 @Composable
 internal fun LibrarySectionMenu(
-    library: UserLibrary,
+    /** Null without a library, which leaves Live TV as the only entry. */
+    library: UserLibrary?,
     libraries: List<UserLibrary>,
     tabs: List<LibrariesSubtab>,
     selectedTab: LibrariesSubtab,
     onTabSelected: (LibrariesSubtab) -> Unit,
     onPickLibrary: (Int) -> Unit,
+    /** Opens Live TV; null hides the entry. */
+    onLiveTvClick: (() -> Unit)?,
 ) {
     SectionToolbarMenu(stringResource(selectedTab.labelRes), selectedTab.icon) { close ->
-        tabs.forEach { tab ->
+        if (library != null) tabs.forEach { tab ->
             SiloMenuItem(
                 label = stringResource(tab.labelRes),
                 icon = tab.icon,
@@ -166,7 +170,19 @@ internal fun LibrarySectionMenu(
                 },
             )
         }
-        if (libraries.size > 1) {
+        // Live TV sits above the libraries, where it is seen without scrolling.
+        if (onLiveTvClick != null) {
+            if (library != null) SiloMenuDivider()
+            SiloMenuItem(
+                label = stringResource(CommonR.string.tv_title),
+                icon = Icons.Outlined.LiveTv,
+                onClick = {
+                    close()
+                    onLiveTvClick()
+                },
+            )
+        }
+        if (library != null && libraries.size > 1) {
             val groups = LibraryMenuGroup.grouped(libraries)
             groups.forEach { (group, members) ->
                 SiloMenuDivider()
@@ -189,9 +205,9 @@ internal fun LibrarySectionMenu(
 
 private val LibrariesSubtab.icon: ImageVector
     get() = when (this) {
-        LibrariesSubtab.Recommended -> Icons.Filled.ViewAgenda
+        LibrariesSubtab.Recommended -> Icons.Outlined.ViewAgenda
         LibrariesSubtab.Browse -> Icons.Filled.Apps
-        LibrariesSubtab.Collections -> Icons.Filled.AutoAwesomeMotion
+        LibrariesSubtab.Collections -> Icons.Outlined.Layers
     }
 
 private val LibrariesSubtab.labelRes: Int
@@ -207,7 +223,7 @@ private val MovieTypes = setOf("movies", "movie")
 
 /** What you do with a library: the library menu's groups, in this order. */
 internal enum class LibraryMenuGroup(val titleRes: Int) {
-    Watch(CommonR.string.library_switcher_watch),
+    Watch(CommonR.string.shell_tab_libraries),
     Listen(CommonR.string.library_switcher_listen),
     Read(CommonR.string.library_switcher_read),
     ;

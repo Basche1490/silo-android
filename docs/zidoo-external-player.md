@@ -33,19 +33,22 @@ Silo still tracks the playback:
   player, a credits marker no longer brings Up Next forward, so if you stop
   during long end credits, choose a longer Show Next Up (1 or 2 minutes) or
   turn on credits skipping.
-  With Settings → Playback → Auto-Play Next Episode on, it opens in the Zidoo
+  With Settings → Playback → **Next episode** on **Auto-play**, it opens in the Zidoo
   player after a countdown, 10 seconds unless you change **Settings →
   External Player → Up Next Countdown** (right away, or 3 to 30 seconds).
   A ring beside the episode counts the seconds down, as in Silo's own player.
   **Play Now** starts it straight away and **Back** returns to the show. The Still Watching Prompt applies as in
   Silo's own player: after that many episodes in a row, Silo waits for Play
   Now. Pausing or seeking in the Zidoo player starts the count again, as it
-  does in Silo's own player; Silo's own intro and credits skips don't.
+  does in Silo's own player; Silo's own intro and credits skips don't. With
+  **Ask** Up Next waits for Play Now, and with **Off** it isn't offered after
+  an episode at all, as in Silo's own player.
 - **Shuffle.** Shuffle on a show, a season or a library plays each pick in
   the Zidoo player. When a pick plays to its end, Silo shows **Up Next at
   Random** with the server's next random pick, a film or an episode, and the
-  same countdown. **Pick Another** asks for a different pick, **Stop
-  Shuffling** ends the shuffle, and **Back** returns to where you started.
+  same countdown (none when Next episode is Off). **Pick Another** asks for a
+  different pick, **Stop Shuffling** ends the shuffle, and **Back** returns to
+  where you started.
   Stopping a pick partway ends there, as it does for Up Next.
 - **The file as it is.** Silo asks the server to plan for the Zidoo player,
   not for Silo's own player, so the server sends the original file: DTS,
@@ -53,7 +56,8 @@ Silo still tracks the playback:
   Zidoo player then does what it always does, for example decoding DTS to PCM
   for a TV without DTS, as its own audio settings say.
 
-Watch Party and casting from a phone keep using Silo's built-in player. If a
+Watch Party, casting from a phone and playback started or moved from a phone
+with Silo's Remote keep using Silo's built-in player. If a
 server administrator ends the session, or the server ends one left paused
 longer than its administrator allows, Silo stops the Zidoo player and shows
 the same notice as its own player ("Playback stopped because it was paused
@@ -238,8 +242,9 @@ Edits to Silo's own files, each marked `[zidoo-fork]` (`git grep "\[zidoo-fork\]
 | `androidTvApp/src/androidMain/AndroidManifest.xml` | `<queries>` for PlexToZidoo; the foreground service |
 | `androidTvApp/.../tv/di/AndroidTvModule.kt` | `includes(externalPlayerTvModule)`; `isCasting = ZidooHandoffCoordinator::isHandingOffNow` on the profile tracker, so Zidoo playback counts as using the profile |
 | `android-shared/.../common/di/PlayerInfraModule.kt` | `bufferingQualityMode = { ZidooSessionStart.bufferingQualityMode { ... } }` on the video session manager, so a hand-off's start ignores learned bandwidth limits and every other start keeps the profile's setting |
+| `androidTvApp/.../tv/ui/screens/player/TvVideoPlaybackStarter.kt` | While a hand-off starts, the starter sends the Zidoo player's capabilities and playback context (`ZidooSessionStart.startParams()`) and `headerAuthenticatedMedia = false`, so the session is planned for the Zidoo player and never on Silo Direct |
 | `androidTvApp/.../tv/ui/navigation/TvAppNavigation.kt` | `handOffToZidooIfEnabled(...)` in the `TvRoute.Player` destination, just before Silo's player is composed; its `onPlayNext` opens the next episode's or shuffle pick's `TvRoute.Player` (with the shuffle id) in place of this one |
-| `androidTvApp/.../tv/ui/screens/settings/TvSettingsScreen.kt` | `item { TvExternalPlayerSettingsGroup() }` |
+| `androidTvApp/.../tv/ui/screens/settings/TvSettingsScreen.kt` | `item { TvExternalPlayerSettingsGroup() }` at the end of the General pane |
 | `androidTvApp/.../tv/ui/navigation/TvAppNavigation.kt` | [Launcher links](#launcher-links): the deep-link collector opens the account a link names before the title, and passes Play from Start to the player |
 | `androidTvApp/.../tv/ui/navigation/TvAudiobookRouting.kt` | Play from Start: `startFromBeginning=true` on `silo://play` links |
 
@@ -257,6 +262,12 @@ containers, and the server's `client_managed_dynamic_range_v1` claim (the
 player presents HDR and Dolby Vision itself). Without that, the server would
 plan for Silo's own player and the TV's audio input, and convert for example
 a 5.1 DTS track for a TV that takes only stereo PCM.
+
+The session never uses Silo Direct. Silo Direct (December 2026) connects
+Silo's own player to the server through a gateway inside the app, on
+addresses such as `http://127.0.0.1:<port>/d/<token>/` that change or close
+whenever Silo replans. Like Silo's Cast, a hand-off leaves out the request
+that turns it on, so the server gives the stream's usual signed address.
 
 Silo then opens PlexToZidoo in its ZDMC mode with the file's server path and a
 stream address on the box itself, `http://127.0.0.1:<port>/<random>/video.mkv`

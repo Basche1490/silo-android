@@ -203,6 +203,8 @@ class ZidooHandoffCoordinator(
     private val shufflePlayback: (shuffleId: String) -> ShufflePlayback,
     /** Settings → Playback → Show Next Up: seconds before the end, 0 for "At end". */
     private val nextUpPromptSeconds: suspend () -> Int,
+    /** Settings → Playback → Next episode: false when it is Off. */
+    private val nextUpEnabled: suspend () -> Boolean = { true },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -426,10 +428,10 @@ class ZidooHandoffCoordinator(
             // Checked first, so a box without PlexToZidoo never opens a server session.
             if (!isPlexToZidooInstalled(appContext)) return fail(runId, NOT_INSTALLED_MESSAGE, canPlayInSilo = true)
 
-            // learned_limit: ignore, so a limit learned from Silo's own player
-            // never turns the hand-off into a transcode.
-            val started = ZidooSessionStart.ignoringLearnedLimits {
-                starter.start(withZidooCapabilities(request))
+            // Planned for the Zidoo player, on signed addresses without Silo
+            // Direct, and with learned_limit: ignore (see ZidooSessionStart).
+            val started = ZidooSessionStart.handingOff(zidooCapabilities(request)) {
+                starter.start(request)
             }
             val ready = when (val result = started) {
                 is VideoPlaybackStartResult.Ready -> result
@@ -486,8 +488,15 @@ class ZidooHandoffCoordinator(
 
             // Looked up while the episode plays, so Up Next is ready the
             // moment the Zidoo player closes. A shuffle asks its server when
-            // the title ends instead, as Silo's own player does.
-            if (shuffle == null) nextEpisode = scope.async { findNextEpisode(ready, request.libraryId) }
+            // the title ends instead, as Silo's own player does. With Next
+            // episode Off, as there, only a shuffle offers what comes next.
+            if (shuffle == null) {
+                if (readNextUpEnabled()) {
+                    nextEpisode = scope.async { findNextEpisode(ready, request.libraryId) }
+                } else {
+                    handoffLog.add("Next episode is Off in Settings: no Up Next")
+                }
+            }
 
             val subtitleTracks = version?.subtitleTracks.orEmpty()
             val title = displayTitle(ready)
@@ -730,9 +739,9 @@ class ZidooHandoffCoordinator(
         setState(runId, ZidooHandoffState.Failed(runId, message, canPlayInSilo, notPlayed))
     }
 
-    /** [request] planned for the Zidoo player's capabilities, when they can be worked out. */
-    private suspend fun withZidooCapabilities(request: VideoPlaybackStartRequest): VideoPlaybackStartRequest {
-        val params = try {
+    /** The Zidoo player's capabilities for [request]; null, and Silo's own, when they can't be worked out. */
+    private suspend fun zidooCapabilities(request: VideoPlaybackStartRequest): StartParams? =
+        try {
             zidooStartParams(request)
         } catch (e: CancellationException) {
             throw e
@@ -740,8 +749,6 @@ class ZidooHandoffCoordinator(
             Log.w(TAG, "Could not describe the Zidoo player; planning for Silo's player", e)
             null
         }
-        return if (params != null) request.copy(recoveryStartParams = params) else request
-    }
 
     /**
      * Silo's stream of the original file, as the plan names it (with its signed
@@ -851,6 +858,17 @@ class ZidooHandoffCoordinator(
             ready.title
         }
     }
+
+    /** Settings → Playback → Next episode is not Off; true when the setting can't be read promptly. */
+    private suspend fun readNextUpEnabled(): Boolean =
+        try {
+            withTimeoutOrNull(SETTING_READ_WAIT_MS) { nextUpEnabled() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read Next episode; offering Up Next", e)
+            null
+        } ?: true
 
     /** Settings → Playback → Show Next Up, or its default when the setting can't be read promptly. */
     private suspend fun readNextUpPromptSeconds(): Int =

@@ -39,7 +39,7 @@ internal fun ColumnScope.MetadataEditor(panel: Panel) {
         if (panel.draft == null) panel.attempt {
             val detail = api.detail(target.id, target.library)
             require(detail.string("type") == target.type)
-            panel.draft = MetadataDraft(detail, api.capabilities?.slotLocks != false)
+            panel.draft = MetadataDraft(detail, panel.management.awaitCapabilities()?.slotLocks != false)
         }
     }
     val draft = panel.draft
@@ -76,7 +76,7 @@ internal fun ColumnScope.MetadataEditor(panel: Panel) {
         Text(stringResource(S.curation_lockFooter), style = MaterialTheme.typography.bodySmall)
         if (ai.enabled) Translation(panel, draft)
         HorizontalDivider()
-        val supported = api.capabilities?.reset != false
+        val supported = panel.management.capabilities?.reset != false
         TextButton(
             enabled = supported && !panel.busy && !draft.dirty && !refreshActive,
             onClick = { reset = true },
@@ -91,8 +91,12 @@ internal fun ColumnScope.MetadataEditor(panel: Panel) {
             scope.launch {
                 panel.attempt {
                     draft.pending.keys.toList().forEach { draft.addPending(it) }
-                    val latest = api.detail(target.id, target.library)
-                    val patch = draft.patch(latest)
+                    // Ask again unless the server said no: the first read may have failed,
+                    // or the server may have been rolled back since. If this read fails, go by the first.
+                    val known = panel.management.awaitCapabilities()
+                    val lockChanges = known?.lockChanges != false &&
+                        (api.capabilities() ?: known)?.lockChanges == true
+                    val patch = draft.patch(if (lockChanges) null else api.detail(target.id, target.library))
                     val id = if (patch.isEmpty()) null else api.patch(target.id, patch)
                     panel.saved(S.curation_metadataSavedToast, id)
                 }

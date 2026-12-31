@@ -32,6 +32,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.siloserver.silo.cast.SiloCastCloseReason
+import org.siloserver.silo.cast.SiloCastCommandReceipt
 import org.siloserver.silo.cast.SiloCastControlCommand
 import org.siloserver.silo.cast.SiloCastError
 import org.siloserver.silo.cast.SiloCastFeature
@@ -58,6 +59,7 @@ import org.siloserver.silo.network.ServerRegistry
 import org.siloserver.silo.network.IdentityTransitionBarrier
 import org.siloserver.silo.network.IdentityTransitionPhase
 import org.siloserver.silo.network.TokenManager
+import org.siloserver.silo.tv.cast.TvSiloCastReceiverPolicy.CommandLog
 
 /**
  * TV-side SiloCast receiver for the cross-platform v2 protocol shared with
@@ -124,12 +126,16 @@ class TvSiloCastReceiver(
     data class StandbyState(
         val controllerName: String?,
         val serverName: String?,
-        /** Set while a full profile handoff prepares a title the phone is about to play. */
+        /** Set while a handoff or launch prepares the incoming title. */
         val preparing: Preparing? = null,
         /** Other non-passive controllers waiting besides [controllerName]. */
         val otherControllerCount: Int = 0,
     ) {
-        data class Preparing(val title: String?)
+        data class Preparing(
+            val title: String?,
+            val isSwitching: Boolean = false,
+            val controllerName: String? = null,
+        )
     }
 
     private val json = Json {
@@ -183,7 +189,14 @@ class TvSiloCastReceiver(
     init {
         identityTransitions.installGate { transition ->
             if (transition.phase == IdentityTransitionPhase.WILL_CHANGE && transition.affectsCurrentIdentity) {
-                synchronized(this@TvSiloCastReceiver) { identityRevision += 1 }
+                synchronized(this@TvSiloCastReceiver) {
+                    identityRevision += 1
+                    controllers.values.filter { it.ownIdentityApproval != null }.forEach {
+                        it.ownIdentityApproval = null
+                        clearPreparing(it, refresh = false)
+                    }
+                    refreshStandbyState()
+                }
             }
         }
     }
@@ -349,6 +362,25 @@ class TvSiloCastReceiver(
         }
     }
 
+    /** The incoming title belongs to this launch, even while the previous player is still on screen. */
+    @Synchronized
+    fun preparingForLaunch(launchId: String?): StandbyState.Preparing? {
+        val launch = pendingLaunch?.takeIf { it.id == launchId }
+            ?: registeredLaunch?.takeIf { it.id == launchId }
+            ?: return null
+        return launch.preparing.takeIf { isAdmittedIdentityCurrentLocked(launch) }?.copy(controllerName = launch.controllerName)
+    }
+
+    /** Send registration and first frame changes without waiting for the next state tick. */
+    @Synchronized
+    fun playerStateChanged(launchId: String?) {
+        val player = activePlayer ?: return
+        if (player.launchId != launchId) return
+        scope?.launch {
+            if (activePlayer === player) runRecovering("player state") { broadcastState() }
+        }
+    }
+
     /**
      * Registers the player on screen. [launchId] is the [Launch.id] the player
      * was opened for, if a phone launched it. Navigation already refuses a stale
@@ -381,12 +413,14 @@ class TvSiloCastReceiver(
         }
         val player = ActivePlayer(
             adapter = adapter,
+            launchId = launchId,
             stateProvider = stateProvider,
             identityGeneration = identityGeneration,
         )
         activePlayer = player
         controllers.values.forEach { clearPreparing(it, refresh = false) }
         _standbyState.value = null
+        playerStateChanged(launchId)
         advertiser.updatePlaying(true)
         return Closeable {
             synchronized(this) {
@@ -584,8 +618,13 @@ class TvSiloCastReceiver(
                 // under another profile, or queued before this controller lost
                 // access, is dropped instead of sent.
                 val stateWriter = launch {
+                    var revision = 0L
                     for (published in session.stateUpdates) {
-                        session.sendIf(SiloCastMessage.State(published.state)) {
+                        val state = published.state.copy(
+                            contextActions = published.state.contextActions.takeIf { session.supports(SiloCastFeature.ContextActions) },
+                            revision = if (session.supports(SiloCastFeature.CommandReceipt)) ++revision else null,
+                        )
+                        session.sendIf(SiloCastMessage.State(state)) {
                             synchronized(this@TvSiloCastReceiver) {
                                 session.isAuthorized && identityManager.activeIdentity?.generationId == published.generation
                             }
@@ -679,15 +718,25 @@ class TvSiloCastReceiver(
         when (message) {
             is SiloCastMessage.Hello -> return handleHello(session, message.hello)
             is SiloCastMessage.HandoffOffer -> handleOffer(session, message.handoffOffer)
+            is SiloCastMessage.HandoffApproved -> {
+                // A hint belongs to one connection and request. It can only
+                // wake the server poll, never grant readiness itself.
+                synchronized(this) {
+                    pendingHandoff?.takeIf {
+                        it.controllerId == session.id && it.requestId == message.handoffApproved.requestId
+                    }?.approvalSignal?.complete(Unit)
+                }
+            }
             is SiloCastMessage.HandoffCancel -> {
                 val cancel = message.handoffCancel
+                if (session.offerRequestId != cancel.requestId) return true
                 val owned = synchronized(this) {
                     pendingHandoff?.takeIf { it.controllerId == session.id && it.requestId == cancel.requestId }
                         ?.also { pendingHandoff = null }
                 }
                 owned?.job?.cancel()
                 session.readyGeneration = null
-                session.ownIdentityProfileId = null
+                session.ownIdentityApproval = null
                 clearPreparing(session)
                 // The phone is still here, so a profile it lent stays for its
                 // next title, as on tvOS. Make sure the idle limit covers one
@@ -700,37 +749,16 @@ class TvSiloCastReceiver(
                     }
                     ?.let { scheduleIdentityEnd(it.generationId, IDENTITY_IDLE_MS) }
             }
-            is SiloCastMessage.Launch -> handleLaunch(session, message.launch)
+            is SiloCastMessage.Launch -> {
+                // Admission moves the preparation to the pending launch. On
+                // refusal, remove the standby cover without waiting for expiry.
+                val preparing = session.preparing
+                handleLaunch(session, message.launch)
+                if (preparing != null) clearPreparing(session, expected = preparing)
+            }
             is SiloCastMessage.Control -> {
                 if (!requireAuthorized(session)) return true
-                if (!session.commandBudget.allow(nowMs())) {
-                    noteRateLimited(session)
-                    return true
-                }
-                if (message.control.name !in SiloCastControlCommand.knownNames) {
-                    // A command from a newer (or retired, like set_hdr_enabled)
-                    // remote. Ignored without an error, as tvOS does: the phone
-                    // shows errors as banners, and nothing happened anyway.
-                    Log.i(TAG, "SiloCast ignoring unsupported command ${message.control.name}")
-                    return true
-                }
-                val player = activePlayer
-                if (player == null) {
-                    session.send(
-                        SiloCastMessage.Error(
-                            SiloCastError(code = "player_not_ready", message = "The TV player is not ready yet."),
-                        ),
-                    )
-                    return true
-                }
-                // Media3 controllers and the Compose-backed state provider are
-                // application-thread confined. The receiver reads the socket
-                // on IO, so cross that boundary before touching the player.
-                withContext(Dispatchers.Main.immediate) {
-                    player.adapter.handle(message.control)
-                }
-                // Everyone sees the change, not only the controller that made it.
-                broadcastState()
+                handleControl(session, message.control)
             }
             is SiloCastMessage.Presence -> {
                 if (session.didReceiveHello) {
@@ -744,6 +772,7 @@ class TvSiloCastReceiver(
                 session.peerClosed = true
                 return false
             }
+            is SiloCastMessage.CommandReceipt,
             is SiloCastMessage.State,
             is SiloCastMessage.Error,
             is SiloCastMessage.HandoffChallenge,
@@ -751,6 +780,51 @@ class TvSiloCastReceiver(
             -> Unit
         }
         return true
+    }
+
+    private suspend fun handleControl(session: ControllerSession, command: SiloCastControlCommand) {
+        val id = command.commandId?.takeIf { it.isNotEmpty() && session.supports(SiloCastFeature.CommandReceipt) }
+        when (val admission = session.commands.admit(id, nowMs())) {
+            CommandLog.Admission.Perform -> Unit
+            CommandLog.Admission.Ignored -> return
+            is CommandLog.Admission.Replay -> return session.send(SiloCastMessage.CommandReceipt(admission.receipt))
+            CommandLog.Admission.UnusableId ->
+                return session.send(SiloCastMessage.Error(SiloCastError("command_failed", "The command ID is too long.")))
+            CommandLog.Admission.RateLimited -> {
+                Log.i(TAG, "SiloCast rate-limiting a controller")
+                return session.send(
+                    // Not remembered: the phone may send this command again later.
+                    if (id != null) SiloCastMessage.CommandReceipt(SiloCastCommandReceipt(id, false, "rate_limited"))
+                    else SiloCastMessage.Error(SiloCastError("rate_limited", "Too many commands. Slow down and try again.")),
+                )
+            }
+        }
+        val code = when {
+            command.name !in SiloCastControlCommand.knownNames -> if (id == null) return else "command_failed"
+            command.name == SiloCastControlCommand.ContextAction && !session.supports(SiloCastFeature.ContextActions) ->
+                "command_failed"
+            else -> withContext(Dispatchers.Main.immediate) {
+                val player = activePlayer
+                when {
+                    !session.isAuthorized || player == null -> "player_not_ready"
+                    command.sessionId != null && player.stateProvider().sessionId != command.sessionId -> "command_failed"
+                    !player.adapter.handle(command) -> "command_failed"
+                    else -> null
+                }
+            }
+        }
+        if (id != null) {
+            val receipt = SiloCastCommandReceipt(id, code == null, code)
+            session.commands.remember(receipt)
+            session.send(SiloCastMessage.CommandReceipt(receipt))
+        } else if (code == "player_not_ready") {
+            session.send(SiloCastMessage.Error(SiloCastError(code, "The TV player is not ready yet.")))
+        } else if (code != null && command.name == SiloCastControlCommand.ContextAction &&
+            session.supports(SiloCastFeature.ContextActions)
+        ) {
+            session.send(SiloCastMessage.Error(SiloCastError(code, "This action is no longer available.")))
+        }
+        if (code == null) broadcastState()
     }
 
     private suspend fun handleHello(session: ControllerSession, hello: SiloCastHello): Boolean {
@@ -845,14 +919,31 @@ class TvSiloCastReceiver(
             return
         }
 
-        val pending = PendingHandoff(controllerId = session.id, requestId = offer.requestId)
+        val pending = PendingHandoff(
+            controllerId = session.id,
+            requestId = offer.requestId,
+            approvalSignal = if (session.supports(SiloCastFeature.HandoffApproved)) CompletableDeferred() else null,
+            preparing = StandbyState.Preparing(
+                title = offer.title?.trim()?.take(MAX_PREPARING_TITLE_LENGTH)?.ifBlank { null },
+                isSwitching = activePlayer != null,
+            ),
+        )
         val superseded = synchronized(this) {
-            pendingHandoff.also { pendingHandoff = pending }
+            if (controllers[session.id] !== session) return
+            val previous = pendingHandoff
+            pendingHandoff = pending
+            session.readyGeneration = null
+            session.ownIdentityApproval = null
+            session.offerRequestId = offer.requestId
+            clearPreparing(session, refresh = false)
+            session.preparing = pending.preparing
+            refreshStandbyState()
+            previous
         }
         superseded?.let { previous ->
             previous.job?.cancel()
             synchronized(this) { controllers[previous.controllerId] }?.takeIf { it !== session }?.let { other ->
-                clearPreparing(other)
+                clearPreparing(other, expected = previous.preparing)
                 // Off this read loop: a stalled peer must not hold up the new offer.
                 scope?.launch {
                     sendHandoffCancel(
@@ -886,8 +977,6 @@ class TvSiloCastReceiver(
                 identityEndJob = null
             }
         }
-        session.readyGeneration = null
-        session.ownIdentityProfileId = null
         val run = receiverRun
         pending.job = scope?.launch {
             // The generation this attempt's completeHandoff installed, if it got that far.
@@ -899,16 +988,14 @@ class TvSiloCastReceiver(
                     session.isAuthorized = matchesEffectiveServer(session.controllerServerId, session.controllerServerIdentity)
                     refreshStandbyState()
                 }
-                ownIdentityReady(session, offer)?.let { ready ->
-                    clearPreparing(session)
-                    if (!finishPendingHandoff(pending)) return@launch
-                    session.ownIdentityProfileId = offer.profileId
+                ownIdentityReady(session, offer, pending)?.let { ready ->
+                    schedulePreparingClear(session, pending.preparing)
                     DiagnosticsCastLogger.event("TV cast handoff skipped on own profile")
                     session.send(SiloCastMessage.HandoffReady(ready))
                     session.offerState(snapshotState())
                     return@launch
                 }
-                var fullHandoff = false
+                if (!isCurrentHandoff(pending)) return@launch
                 var preparedGeneration: String? = null
                 val ready = identityManager.prepare(
                     offer = offer,
@@ -916,10 +1003,7 @@ class TvSiloCastReceiver(
                     controllerDeviceName = session.controllerDeviceName,
                     receiverRun = run,
                     allowReuse = allowReuse,
-                    onFullHandoff = {
-                        fullHandoff = true
-                        showPreparing(session, offer.title)
-                    },
+                    approvalSignal = pending.approvalSignal,
                     beforeActivation = {
                         // Another controller may have started a title while the
                         // server approved this one.
@@ -931,8 +1015,6 @@ class TvSiloCastReceiver(
                     if (!isCurrentHandoff(pending)) throw CancellationException("The handoff was superseded.")
                     session.send(SiloCastMessage.HandoffChallenge(challenge))
                 }
-                // A reuse is instant; drop a cancelled offer's title.
-                if (!fullHandoff) clearPreparing(session)
                 if (!finishPendingHandoff(pending)) {
                     // The controller left or was superseded after approval. A
                     // fresh identity nobody can launch under is handed back; a
@@ -944,17 +1026,17 @@ class TvSiloCastReceiver(
                     }
                     return@launch
                 }
-                completeHandoff(session, checkNotNull(preparedGeneration), ready, fullHandoff) { grantedGeneration = it }
+                completeHandoff(session, checkNotNull(preparedGeneration), ready, pending.preparing) { grantedGeneration = it }
             } catch (e: CancellationException) {
                 throw e
             } catch (refusal: ReplaceConfirmationRequired) {
-                clearPreparing(session)
+                clearPreparing(session, expected = pending.preparing)
                 finishPendingHandoff(pending)
                 if (synchronized(this@TvSiloCastReceiver) { controllers[session.id] === session }) {
                     runCatching { sendReplaceConfirmationRequired(session, offer.requestId, refusal.nowPlaying) }
                 }
             } catch (t: Throwable) {
-                clearPreparing(session)
+                clearPreparing(session, expected = pending.preparing)
                 // Readiness was granted but `handoff_ready` never reached the
                 // phone: hand back the generation this attempt granted (a
                 // newer handoff from the same phone may own the session's
@@ -983,20 +1065,19 @@ class TvSiloCastReceiver(
         }
     }
 
-    /**
-     * Readiness is this controller's alone: an earlier controller's launch
-     * must never play under this profile. Issues the resume token and tells
-     * the others the TV now plays as someone else.
-     */
-    /**
-     * Makes [session] the only controller ready for [generation] and issues
-     * its resume token. Caller holds the receiver monitor.
-     */
-    private fun grantReadiness(session: ControllerSession, generation: String): ResumeTokenGrant {
+    /** Only the most recent handoff may launch. Caller holds the receiver lock. */
+    private fun clearOtherReadiness(session: ControllerSession) {
         controllers.values.filter { it !== session }.forEach {
             it.readyGeneration = null
-            it.ownIdentityProfileId = null
+            it.ownIdentityApproval = null
+            clearPreparing(it, refresh = false)
         }
+        refreshStandbyState()
+    }
+
+    /** Issues the resume token for [generation]. Caller holds the receiver lock. */
+    private fun grantReadiness(session: ControllerSession, generation: String): ResumeTokenGrant {
+        clearOtherReadiness(session)
         session.readyGeneration = generation
         session.isAuthorized = true
         val token = if (session.supports(SiloCastFeature.ResumeToken)) {
@@ -1016,7 +1097,7 @@ class TvSiloCastReceiver(
         session: ControllerSession,
         generation: String,
         ready: SiloCastHandoffReady,
-        fullHandoff: Boolean,
+        preparing: StandbyState.Preparing,
         onGranted: (generation: String) -> Unit,
     ) {
         // Readiness is granted only while the generation this offer prepared
@@ -1032,19 +1113,13 @@ class TvSiloCastReceiver(
         // A cross-server identity changes the effective server under the
         // other controllers.
         reconcileAuthorization()
+        schedulePreparingClear(session, preparing)
         session.send(SiloCastMessage.HandoffReady(ready.copy(resumeToken = resumeToken.token)))
         session.offerState(snapshotState())
         // Replaces the old ready-without-launch timeout: with nothing playing,
         // the profile goes back after the idle limit. A player cancels this
         // when it opens.
         if (activePlayer == null) scheduleIdentityEnd(generation, IDENTITY_IDLE_MS)
-        if (fullHandoff) {
-            session.preparingClearJob?.cancel()
-            session.preparingClearJob = scope?.launch {
-                delay(PREPARING_AFTER_READY_MS)
-                clearPreparing(session)
-            }
-        }
     }
 
     private fun isCurrentHandoff(pending: PendingHandoff): Boolean =
@@ -1101,7 +1176,11 @@ class TvSiloCastReceiver(
         }
         val generation = if (onOwnIdentity) null else borrowed?.generationId
         val launchOwner = UUID.randomUUID().toString()
-        val admitted = AdmittedLaunch(launchOwner, generation, identity.revision)
+        val admitted = AdmittedLaunch(
+            launchOwner, generation, identity.revision,
+            preparing = session.preparing ?: StandbyState.Preparing(null, isSwitching = activePlayer != null),
+            controllerName = session.controllerDeviceName,
+        )
         val refusal = synchronized(this) {
             when {
                 // The controller left while this was in flight.
@@ -1109,12 +1188,16 @@ class TvSiloCastReceiver(
                 pendingLaunch != null -> SiloCastError(code = "launch_pending", message = LAUNCH_PENDING_MESSAGE)
                 // The identity changed since the checks above, or its hand-back
                 // has committed.
-                !isAdmittedIdentityCurrentLocked(admitted) -> SiloCastError(
+                !isAdmittedIdentityCurrentLocked(admitted) ||
+                    (onOwnIdentity && session.ownIdentityApproval == null) ||
+                    (!onOwnIdentity && session.readyGeneration != generation) -> SiloCastError(
                     code = "handoff_required",
                     message = "Prepare the phone profile before playing.",
                 )
                 else -> {
                     pendingLaunch = admitted
+                    clearPreparing(session, refresh = false)
+                    refreshStandbyState()
                     null
                 }
             }
@@ -1140,10 +1223,7 @@ class TvSiloCastReceiver(
             clearPendingLaunch(launchOwner, dropQueued = true)
         }
         session.readyGeneration = null
-        session.ownIdentityProfileId = null
-        // The TV is opening the player now; the preparing view is done.
-        clearPreparing(session, refresh = false)
-        _standbyState.value = null
+        session.ownIdentityApproval = null
     }
 
     /**
@@ -1203,10 +1283,12 @@ class TvSiloCastReceiver(
     private suspend fun isPlayingUnderProfile(offer: SiloCastHandoffOffer): Boolean {
         identityManager.activeIdentity?.let { identity ->
             return identity.profileId == offer.profileId &&
+                RemotePlaybackOwnIdentityPolicy.canBeSameAccount(identity.userId, offer.userId) &&
                 AndroidServerRegistry.serversMatch(identity.serverId, identity.serverIdentity, offer.serverId, offer.serverIdentity)
         }
         val server = serverRegistry.activeEntry.value ?: return false
         return tokenManager.getProfileId() == offer.profileId &&
+            RemotePlaybackOwnIdentityPolicy.canBeSameAccount(serverRegistry.activeAccount.value?.serverUserId, offer.userId) &&
             AndroidServerRegistry.serversMatch(server.id, server.verifiedServerId, offer.serverId, offer.serverIdentity)
     }
 
@@ -1259,21 +1341,6 @@ class TvSiloCastReceiver(
     }
 
     /**
-     * Tells a controller over its command budget once a second at most;
-     * replying to every dropped command would only add to the flood.
-     */
-    private suspend fun noteRateLimited(session: ControllerSession) {
-        val now = nowMs()
-        val last = session.rateLimitNoticeAtMs
-        if (last != null && now - last < RATE_LIMIT_NOTICE_MS) return
-        session.rateLimitNoticeAtMs = now
-        Log.i(TAG, "SiloCast rate-limiting a controller")
-        session.send(
-            SiloCastMessage.Error(SiloCastError(code = "rate_limited", message = "Too many commands. Slow down and try again.")),
-        )
-    }
-
-    /**
      * The server refused to refresh the borrowed profile: everyone watching
      * loses the title, not only the phone that lent it. The overlay is already
      * gone, so the identity ends without a server logout.
@@ -1323,6 +1390,7 @@ class TvSiloCastReceiver(
                     activeGeneration = activeGeneration,
                 )
                 if (decision.clearsReadiness) controller.readyGeneration = null
+                if (!decision.isAuthorized || activeGeneration != null) controller.ownIdentityApproval = null
                 controller.isAuthorized = decision.isAuthorized
                 when {
                     decision.isAuthorized && !wasAuthorized -> controller to true
@@ -1505,13 +1573,13 @@ class TvSiloCastReceiver(
         repeat(SETTLE_ATTEMPTS) {
             val observed = identityTransitions.generation.value
             identityTransitions.withCurrentGeneration(observed) {
-                val ownProfileId = session.ownIdentityProfileId
-                // Launch-ready on the TV's own identity: still signed in as
-                // that profile with no phone's identity installed since.
-                val onOwnIdentity = ownProfileId != null &&
+                val revision = synchronized(this@TvSiloCastReceiver) { identityRevision }
+                val approval = session.ownIdentityApproval
+                val onOwnIdentity = approval != null &&
                     identityManager.activeIdentity == null &&
                     !tokenManager.hasTemporaryScope() &&
-                    tokenManager.getProfileId() == ownProfileId
+                    approval.matches(tokenManager.snapshotCurrentScope(), revision) &&
+                    !tokenManager.getAccessToken().isNullOrBlank()
                 // activeIdentity is unpublished as soon as an end starts, so a
                 // launch never lands on an identity being handed back. Only the
                 // controller whose handoff produced it may launch under it.
@@ -1520,7 +1588,7 @@ class TvSiloCastReceiver(
                 }
                 val own = serverRegistry.activeEntry.value
                 LaunchIdentity(
-                    revision = synchronized(this@TvSiloCastReceiver) { identityRevision },
+                    revision = revision,
                     onOwnIdentity = onOwnIdentity,
                     borrowed = borrowed,
                     serverId = if (onOwnIdentity) serverRegistry.activeServerId.value else borrowed?.serverId,
@@ -1582,20 +1650,40 @@ class TvSiloCastReceiver(
     private suspend fun ownIdentityReady(
         session: ControllerSession,
         offer: SiloCastHandoffOffer,
+        pending: PendingHandoff,
     ): SiloCastHandoffReady? {
-        val ownServerId = serverRegistry.activeServerId.value
-        val ownScope = tokenManager.snapshotCurrentScope()
-        val accepts = RemotePlaybackOwnIdentityPolicy.accepts(
-            authorizedAtHello = session.isAuthorized &&
-                AndroidServerRegistry.serverIdsMatch(session.controllerServerId, ownServerId),
-            holdsTemporaryIdentity = identityManager.activeIdentity != null || tokenManager.hasTemporaryScope(),
-            signedIn = !tokenManager.getAccessToken().isNullOrBlank(),
-            ownServerId = ownScope?.serverId?.takeIf { AndroidServerRegistry.serverIdsMatch(it, ownServerId) },
-            ownProfileId = ownScope?.profileId,
-            offerServerId = offer.serverId,
-            offerProfileId = offer.profileId,
-        )
-        if (!accepts) return null
+        val observed = identityTransitions.generation.value
+        val accepted = identityTransitions.withCurrentGeneration(observed) {
+            val server = serverRegistry.activeEntry.value ?: return@withCurrentGeneration false
+            val own = tokenManager.snapshotCurrentScope() ?: return@withCurrentGeneration false
+            if (own.serverId != server.id || server.id != serverRegistry.activeServerId.value) {
+                return@withCurrentGeneration false
+            }
+            val accepts = RemotePlaybackOwnIdentityPolicy.accepts(
+                authorizedAtHello = session.isAuthorized && AndroidServerRegistry.serversMatch(
+                    session.controllerServerId, session.controllerServerIdentity, server.id, server.verifiedServerId,
+                ),
+                holdsTemporaryIdentity = identityManager.activeIdentity != null || tokenManager.hasTemporaryScope(),
+                signedIn = !tokenManager.getAccessToken().isNullOrBlank(),
+                ownServerId = server.id,
+                ownServerIdentity = server.verifiedServerId,
+                ownProfileId = own.profileId,
+                offerServerId = offer.serverId,
+                offerServerIdentity = offer.serverIdentity,
+                offerProfileId = offer.profileId,
+                ownUserId = serverRegistry.activeAccount.value
+                    ?.takeIf { it.localAccountId == own.accountId }?.serverUserId,
+                offerUserId = offer.userId,
+            )
+            if (!accepts) return@withCurrentGeneration false
+            synchronized(this@TvSiloCastReceiver) {
+                if (!finishPendingHandoff(pending)) throw CancellationException("The handoff was superseded.")
+                clearOtherReadiness(session)
+                session.ownIdentityApproval = RemotePlaybackOwnIdentityPolicy.Approval(own, identityRevision)
+            }
+            true
+        } ?: error("The TV switched to another profile. Try again.")
+        if (!accepted) return null
         return SiloCastHandoffReady(
             requestId = offer.requestId,
             serverId = offer.serverId,
@@ -1608,16 +1696,23 @@ class TvSiloCastReceiver(
         )
     }
 
-    private fun showPreparing(session: ControllerSession, title: String?) {
+    @Synchronized
+    private fun schedulePreparingClear(session: ControllerSession, preparing: StandbyState.Preparing) {
+        if (session.preparing !== preparing) return
         session.preparingClearJob?.cancel()
-        session.preparingClearJob = null
-        session.preparing = StandbyState.Preparing(
-            title = title?.trim()?.take(MAX_PREPARING_TITLE_LENGTH)?.ifBlank { null },
-        )
-        refreshStandbyState()
+        session.preparingClearJob = scope?.launch {
+            delay(PREPARING_AFTER_READY_MS)
+            clearPreparing(session, expected = preparing)
+        }
     }
 
-    private fun clearPreparing(session: ControllerSession, refresh: Boolean = true) {
+    @Synchronized
+    private fun clearPreparing(
+        session: ControllerSession,
+        refresh: Boolean = true,
+        expected: StandbyState.Preparing? = null,
+    ) {
+        if (expected != null && session.preparing !== expected) return
         session.preparingClearJob?.cancel()
         session.preparingClearJob = null
         if (session.preparing == null) return
@@ -1633,12 +1728,17 @@ class TvSiloCastReceiver(
      */
     @Synchronized
     private fun refreshStandbyState() {
-        if (activePlayer != null || pendingLaunch != null) {
+        if (activePlayer != null) {
             _standbyState.value = null
             return
         }
         val serverName = identityManager.activeIdentity?.serverName ?: serverRegistry.activeEntry.value?.displayName
-        val preparing = controllers.values.lastOrNull { it.preparing != null }
+        pendingLaunch?.takeIf { isAdmittedIdentityCurrentLocked(it) }?.let { launch ->
+            _standbyState.value = StandbyState(launch.controllerName, serverName, launch.preparing)
+            return
+        }
+        val preparing = pendingHandoff?.let { controllers[it.controllerId] }?.takeIf { it.preparing != null }
+            ?: controllers.values.lastOrNull { it.preparing != null }
         if (preparing != null) {
             _standbyState.value = StandbyState(
                 controllerName = preparing.controllerDeviceName,
@@ -1804,13 +1904,16 @@ class TvSiloCastReceiver(
         @Volatile
         var clientKind: String? = null
 
+        /** Only the latest offer on this connection can still be cancelled. */
+        var offerRequestId: String? = null
+
         /** The borrowed identity generation this controller's handoff produced; a launch needs it active. */
         @Volatile
         var readyGeneration: String? = null
 
-        /** Launch-ready on the TV's own identity for this profile (no handoff ran). */
+        /** A launch must still have the TV account and profile that accepted this offer. */
         @Volatile
-        var ownIdentityProfileId: String? = null
+        var ownIdentityApproval: RemotePlaybackOwnIdentityPolicy.Approval? = null
 
         @Volatile
         var preparing: StandbyState.Preparing? = null
@@ -1818,9 +1921,7 @@ class TvSiloCastReceiver(
         @Volatile
         var missedHeartbeats: Int = 0
 
-        @Volatile
-        var rateLimitNoticeAtMs: Long? = null
-        val commandBudget = TvSiloCastReceiverPolicy.CommandBudget()
+        val commands = CommandLog()
 
         /** The latest state for this controller's writer; older frames are dropped. */
         val stateUpdates = Channel<PublishedState>(Channel.CONFLATED)
@@ -1895,7 +1996,12 @@ class TvSiloCastReceiver(
     }
 
     /** The one in-flight handoff and the controller that offered it. */
-    private class PendingHandoff(val controllerId: String, val requestId: String) {
+    private class PendingHandoff(
+        val controllerId: String,
+        val requestId: String,
+        val approvalSignal: CompletableDeferred<Unit>?,
+        val preparing: StandbyState.Preparing,
+    ) {
         @Volatile
         var job: Job? = null
     }
@@ -1910,7 +2016,13 @@ class TvSiloCastReceiver(
      * A launch as admitted: the phone's borrowed identity [generation] (null on
      * the TV's own identity) and the receiver's [identityRevision] then.
      */
-    private data class AdmittedLaunch(val id: String, val generation: String?, val identityRevision: Long)
+    private data class AdmittedLaunch(
+        val id: String,
+        val generation: String?,
+        val identityRevision: Long,
+        val preparing: StandbyState.Preparing,
+        val controllerName: String?,
+    )
 
     /** What a launch would play on: the TV's own profile or a [borrowed] one, as of [revision]. */
     private data class LaunchIdentity(
@@ -1923,6 +2035,7 @@ class TvSiloCastReceiver(
 
     private data class ActivePlayer(
         val adapter: TvSiloCastPlayerAdapter,
+        val launchId: String?,
         val stateProvider: () -> SiloCastPlaybackState,
         val identityGeneration: String?,
         val unregistered: CompletableDeferred<Unit> = CompletableDeferred(),
@@ -1937,7 +2050,6 @@ class TvSiloCastReceiver(
         const val MAX_MISSED_HEARTBEATS = 3
         const val AUTH_GRACE_MS = 5_000L
         const val GOODBYE_TIMEOUT_MS = 1_000L
-        const val RATE_LIMIT_NOTICE_MS = 1_000L
         const val IDENTITY_END_GRACE_MS = 2_000L
         const val PLAYBACK_TEARDOWN_TIMEOUT_MS = 15_000L
         const val PENDING_LAUNCH_TIMEOUT_MS = 30_000L

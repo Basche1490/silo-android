@@ -19,16 +19,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -68,11 +64,12 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import org.siloserver.silo.common.cards.LocalEpisodeSpoilerPrefs
 import org.siloserver.silo.common.i18n.currentFormatLocale
-import org.siloserver.silo.common.overlays.wideCardOverlayScale
+import org.siloserver.silo.common.overlays.CardOverlayVariant
+import org.siloserver.silo.common.overlays.CardWatchStatusBadge
+import org.siloserver.silo.overlays.CardWatchStatus
 import org.siloserver.silo.common.ui.components.SpoilerImage
 import org.siloserver.silo.common.ui.components.DefaultArtworkKind
 import org.siloserver.silo.common.ui.components.ThumbhashImage
@@ -87,8 +84,10 @@ import org.siloserver.silo.tv.ui.components.TvMediaCardActions
 import org.siloserver.silo.tv.ui.components.TvMediaCardContextMenu
 import org.siloserver.silo.tv.ui.components.bidiIsolated
 import org.siloserver.silo.tv.ui.components.tvEpisodeCardWidth
+import org.siloserver.silo.tv.ui.components.tvPlayKey
 import org.siloserver.silo.tv.ui.focus.requestFocusUntilObserved
 import org.siloserver.silo.tv.ui.theme.TvRailScrollBehavior
+import org.siloserver.silo.tv.ui.theme.fromLayoutStart
 import org.siloserver.silo.tv.ui.theme.tvRailPinOnFocus
 import org.siloserver.silo.tv.ui.theme.SiloOnSurface
 import org.siloserver.silo.tv.ui.theme.SiloSecondaryText
@@ -176,15 +175,18 @@ internal fun TvSeriesEpisodeRailSkeleton() {
 internal fun TvDetailEpisodeRail(
     episodes: List<EpisodeListItem>,
     onEpisodeSelected: (EpisodeListItem) -> Unit,
-    favoriteStates: Map<String, Boolean>,
-    onSetWatched: (contentId: String, watched: Boolean) -> Unit,
-    onSetFavorite: (contentId: String, favorite: Boolean) -> Unit,
+    favoriteStates: Map<String, Boolean> = emptyMap(),
+    /** A card's long-press menu; leaving both out leaves out the menu. */
+    onSetWatched: ((contentId: String, watched: Boolean) -> Unit)? = null,
+    onSetFavorite: ((contentId: String, favorite: Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
     currentContentId: String? = null,
     onEpisodeFocused: ((EpisodeListItem) -> Unit)? = null,
     onDirectionUp: (() -> Boolean)? = null,
     usesSeriesGeometry: Boolean = false,
     carouselJump: TvEpisodeCarouselJump? = null,
+    /** Sits on the card focus enters the rail at, for the page to focus on a return. */
+    entryFocusRequester: FocusRequester? = null,
     hasPreviousEpisodes: Boolean = false,
     hasNextEpisodes: Boolean = false,
     carouselLoadError: Boolean = false,
@@ -196,8 +198,12 @@ internal fun TvDetailEpisodeRail(
     gapRail: EpisodeGapRail? = null,
     /** A gap card took focus; the hero shows it in place of an episode. */
     onGapFocused: ((EpisodeRailEntry) -> Unit)? = null,
+    /** A skipped-seasons marker took focus: the hero keeps what it showed. */
+    onSeasonGapFocused: () -> Unit = {},
+    /** Select on a skipped-seasons marker: what its season picker entry does. */
+    onSeasonGapSelected: (EpisodeRailEntry.SeasonGap) -> Unit = {},
 ) {
-    if (episodes.isEmpty()) return
+    if (episodes.isEmpty() && gapRail?.entries.isNullOrEmpty()) return
     val entries = gapRail?.entries ?: remember(episodes) { episodes.map { EpisodeRailEntry.Episode(it) } }
 
     val layoutDirection = LocalLayoutDirection.current
@@ -211,7 +217,7 @@ internal fun TvDetailEpisodeRail(
     // retain that exact episode for every Up/Down round-trip through the
     // selector and supporting rails. Keying by the first episode resets this
     // memory on legacy routes. Series keeps it across prepends and appends.
-    val episodeSetKey = if (usesSeriesGeometry) "continuous-series" else episodes.first().contentId
+    val episodeSetKey = if (usesSeriesGeometry) "continuous-series" else entries.first().key
     var rememberedFocusedContentId by remember(episodeSetKey) { mutableStateOf<String?>(null) }
     val entryIndex = remember(rememberedFocusedContentId, currentRowId, entries) {
         val targetId = rememberedFocusedContentId
@@ -221,7 +227,7 @@ internal fun TvDetailEpisodeRail(
     }
     // Default focus target: the remembered episode, falling back to current.
     // Mirrors tvOS's focusedEpisodeContentId plus its suggestedEpisode entry.
-    val defaultFocusRequester = remember { FocusRequester() }
+    val defaultFocusRequester = entryFocusRequester ?: remember { FocusRequester() }
     var observedFocusedContentId by remember { mutableStateOf<String?>(null) }
 
     // The jump can arrive before its season joins the continuous rail (the
@@ -403,12 +409,35 @@ internal fun TvDetailEpisodeRail(
                         (direction == 1 && index == entries.lastIndex)
                 )) {
                     if ((direction < 0 && hasPreviousEpisodes) || (direction > 0 && hasNextEpisodes)) {
-                        val edgeEpisode = if (direction < 0) episodes.first() else episodes.last()
-                        onCarouselEdgeRequested(edgeEpisode.contentId, direction)
+                        val edgeEpisode = if (direction < 0) episodes.firstOrNull() else episodes.lastOrNull()
+                        edgeEpisode?.let { onCarouselEdgeRequested(it.contentId, direction) }
                     }
                     // At the real series ends, horizontal input stays in this rail.
                     true
                 } else false
+            }
+            if (entry is EpisodeRailEntry.SeasonGap) {
+                if (gapRail == null) return@itemsIndexed
+                TvSeasonGapCard(
+                    entry = entry,
+                    rail = gapRail,
+                    onClick = { onSeasonGapSelected(entry) },
+                    modifier = Modifier
+                        .tvRailPinOnFocus(listState, index + if (hasPreviousEpisodes) 1 else 0, TvDetailHorizontalInset)
+                        .then(edgeKeys)
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused) {
+                                observedFocusedContentId = entry.key
+                                rememberedFocusedContentId = entry.key
+                                jumpLanding.focused(entry.key)
+                                onSeasonGapFocused()
+                            } else if (observedFocusedContentId == entry.key) {
+                                observedFocusedContentId = null
+                            }
+                        }
+                        .then(if (isEntryTarget) Modifier.focusRequester(defaultFocusRequester) else Modifier),
+                )
+                return@itemsIndexed
             }
             if (entry !is EpisodeRailEntry.Episode) {
                 if (gapRail == null) return@itemsIndexed
@@ -446,8 +475,8 @@ internal fun TvDetailEpisodeRail(
                 isCurrent = isCurrent,
                 isFavorite = favoriteStates[episode.contentId] ?: false,
                 onClick = { onEpisodeSelected(episode) },
-                onSetWatched = { watched -> onSetWatched(episode.contentId, watched) },
-                onSetFavorite = { favorite -> onSetFavorite(episode.contentId, favorite) },
+                onSetWatched = onSetWatched?.let { set -> { watched -> set(episode.contentId, watched) } },
+                onSetFavorite = onSetFavorite?.let { set -> { favorite -> set(episode.contentId, favorite) } },
                 usesSeriesGeometry = usesSeriesGeometry,
                 episodeLabels = episodeLabels,
                 modifier = Modifier
@@ -457,6 +486,10 @@ internal fun TvDetailEpisodeRail(
                         TvDetailHorizontalInset,
                     )
                     .then(edgeKeys)
+                    // Select already plays an episode on the Series page; Play does the same.
+                    .then(
+                        if (usesSeriesGeometry) Modifier.tvPlayKey(episode.contentId) { onEpisodeSelected(episode) } else Modifier,
+                    )
                     .onFocusChanged { focusState ->
                         if (focusState.isFocused) {
                             observedFocusedContentId = episode.contentId
@@ -520,8 +553,8 @@ private fun TvDetailEpisodeCard(
     isCurrent: Boolean,
     isFavorite: Boolean,
     onClick: () -> Unit,
-    onSetWatched: (Boolean) -> Unit,
-    onSetFavorite: (Boolean) -> Unit,
+    onSetWatched: ((Boolean) -> Unit)?,
+    onSetFavorite: ((Boolean) -> Unit)?,
     usesSeriesGeometry: Boolean,
     episodeLabels: String?,
     modifier: Modifier = Modifier,
@@ -568,19 +601,10 @@ private fun TvDetailEpisodeCard(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick,
-                onLongClick = { menuExpanded = true },
+                onLongClick = { menuExpanded = true }.takeUnless { actions.isEmpty },
             ),
         verticalArrangement = Arrangement.spacedBy(if (usesSeriesGeometry) SeriesStillToCaption else 9.dp),
     ) {
-        TvMediaCardContextMenu(
-            expanded = menuExpanded,
-            onDismiss = { menuExpanded = false },
-            actions = actions,
-            isPlayed = episode.userData?.played == true,
-            isFavorite = isFavorite,
-            isInWatchlist = false,
-        )
-
         // Still
         Box(
             modifier = Modifier
@@ -603,6 +627,16 @@ private fun TvDetailEpisodeCard(
                     },
                 ),
         ) {
+            // In the still box: an open menu adds an empty child, which the spaced Column would add a gap for.
+            TvMediaCardContextMenu(
+                expanded = menuExpanded,
+                onDismiss = { menuExpanded = false },
+                actions = actions,
+                isPlayed = episode.userData?.played == true,
+                isFavorite = isFavorite,
+                isInWatchlist = false,
+            )
+
             SpoilerImage(
                 url = episode.stillUrl,
                 thumbhash = episode.stillThumbhash,
@@ -614,29 +648,16 @@ private fun TvDetailEpisodeCard(
             )
 
             if (episode.userData?.played == true) {
-                // At the wide cards' overlay scale, like their badges.
-                val checkScale = wideCardOverlayScale()
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = 0.35f)),
                 )
-                Box(
-                    modifier = Modifier
-                        .padding(6.dp * checkScale)
-                        .size(20.dp * checkScale)
-                        .clip(CircleShape)
-                        .background(Color.White)
-                        .align(Alignment.TopEnd),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = null,
-                        tint = Color.Black,
-                        modifier = Modifier.size(9.dp * checkScale),
-                    )
-                }
+                CardWatchStatusBadge(
+                    status = CardWatchStatus.Watched,
+                    variant = CardOverlayVariant.Wide,
+                    isTv = true,
+                )
             }
 
             episode.progressFraction()?.let { fraction ->
@@ -718,7 +739,7 @@ private fun TvDetailEpisodeCard(
                 // spoiler protection empties them, so the cards stay one height.
                 Text(
                     text = visibleOverview.orEmpty(),
-                    style = CaptionOverviewStyle,
+                    style = CaptionOverviewStyle.fromLayoutStart(),
                     color = SiloSecondaryText,
                     minLines = 3,
                     maxLines = 3,

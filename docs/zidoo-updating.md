@@ -248,6 +248,33 @@ If Silo changes that value, keep Silo's new one inside the braces. Until
 December 2026 this edit sat on the audiobook session manager in
 `AndroidTvModule.kt`, where it never reached a video start.
 
+**`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/screens/player/TvVideoPlaybackStarter.kt`**,
+in `start`, where Silo works out the capabilities and playback context it
+sends:
+
+```kotlin
+// [zidoo-fork] A Zidoo hand-off is planned for the Zidoo player (see ZidooSessionStart).
+val zidoo = org.siloserver.silo.common.player.external.ZidooSessionStart.startParams()
+val playbackContext = zidoo?.clientPlaybackContext ?: capabilityDetector.detectPlaybackContext(…)
+val capabilities = zidoo?.capabilities ?: precomputedCapabilities.forVideoSource(version)
+```
+
+and as the `headerAuthenticatedMedia` argument of the `startVideoSessionV3(`
+call:
+
+```kotlin
+// [zidoo-fork] Like Cast, a hand-off keeps signed stream addresses and never asks Silo Direct.
+headerAuthenticatedMedia = !org.siloserver.silo.common.player.external.ZidooSessionStart.isStarting(),
+```
+
+Until December 2026 the hand-off passed the Zidoo player's capabilities in
+`recoveryStartParams`, and the starter used them. Silo then made the starter
+detect capabilities afresh on every start, so this edit puts them back for a
+hand-off only. Without the second line, Silo would plan the hand-off on Silo
+Direct, whose addresses play only inside Silo (see
+[Behaviour the fork must keep](#behaviour-the-fork-must-keep)). If Silo changes either line, keep Silo's new value after `?:` or behind
+the `!isStarting()` check.
+
 **`shared/src/androidMain/kotlin/org/siloserver/silo/network/SecureSharedPrefs.kt`**,
 in `createSecureSharedPrefs`, ahead of Silo's own code, which moved into
 `openSecurePrefs`:
@@ -278,8 +305,9 @@ import org.siloserver.silo.tv.ui.screens.player.external.handOffToZidooIfEnabled
 and, in the `TvRoute.Player` destination, a block just before Silo's own
 player is composed (before the `TvPlayerScreen(` call and the playback-display
 binding that precedes it). It passes the destination's values (content id,
-file, quality, resume position, tracks, room, cast launch, shuffle,
-auto-advance count) to `handOffToZidooIfEnabled`, returns from the destination
+file, quality, resume position, tracks, room, cast launch, whether a phone's
+Remote started it (`remoteStart = remoteStart != null`), shuffle, auto-advance
+count) to `handOffToZidooIfEnabled`, returns from the destination
 when it took over, and, for Up Next, opens the next episode's or shuffle
 pick's `TvRoute.Player`, passing the shuffle id on (`onPlayNext`).
 If a merge removed it, copy it back from the fork's version before the merge:
@@ -297,7 +325,7 @@ launcher (see [Launcher links](zidoo-external-player.md#launcher-links)):
   `ServerIdentityRepository` as `serverIdentities` and reads `LocalContext`
   as `deepLinkContext`;
 - in the Watch Next deep-link `LaunchedEffect`, `var askedProfileFor: Uri? = null`
-  after `var attempts = 0`, and, right after `contentId` is read and before
+  after `val attempts = DeepLinkAttempts()`, and, right after `contentId` is read and before
   Silo's Watch Party check, a block between `// [zidoo-fork]` and
   `// [zidoo-fork] end` that opens the link's account through
   `tvLinkAccountStep` and `openTvLinkAccount`, then lands on Main (or the
@@ -313,7 +341,9 @@ and `startPositionSeconds` on `TvPlaybackDeepLinkArgs`, its parse in
 `parseTvPlaybackDeepLinkArgs` with the `START_FROM_BEGINNING` constant, and
 the `currentStartPosition` parameter and start-over check in
 `tvPlaybackDeepLinkArrived`. Each line is marked `[zidoo-fork]`; the unit
-tests at the end of `TvAudiobookRoutingTest.kt` cover them.
+tests in `TvAudiobookRoutingTest.kt` cover them. Silo deleted its own tests
+from that file in December 2026, so it now holds only the fork's two. If a
+merge deletes it again, keep the fork's copy.
 
 **`androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/screens/settings/TvSettingsScreen.kt`**,
 one import:
@@ -322,8 +352,9 @@ one import:
 import org.siloserver.silo.tv.ui.screens.player.external.TvExternalPlayerSettingsGroup // [zidoo-fork]
 ```
 
-and one list item in the general settings pane, just before the Experimental
-group:
+and one list item at the end of the General settings pane, after Silo's
+Features group (Silo's December 2026 settings redesign removed the
+Experimental group it used to sit above):
 
 ```kotlin
 // [zidoo-fork] Settings → External Player (Zidoo via PlexToZidoo).
@@ -337,8 +368,10 @@ fork calls. The build step then fails with errors in the fork's files. These
 are the dependencies to check:
 
 - **Playback start:** `TvVideoPlaybackStarter` (Koin name
-  `tvVideoPlaybackStarter`), `VideoPlaybackStartRequest` (including
-  `recoveryStartParams` and `resumePositionOverride`) and
+  `tvVideoPlaybackStarter`; its `capabilityDetector` calls and its
+  `headerAuthenticatedMedia` argument, which the `[zidoo-fork]` edit there
+  replaces for a hand-off), `VideoPlaybackStartRequest` (including
+  `resumePositionOverride`) and
   `VideoPlaybackStartResult.Ready` (session id, file and versions, stream URL
   and headers, delivery and play method, `sourceStartPositionSeconds`, the
   `intro`, `credits`, `recap`, `preview` and `markerSegments` markers, series,
@@ -369,10 +402,21 @@ are the dependencies to check:
 - **Capabilities:** `PlaybackCapabilityDetector` and the playback context
   models the server plans with (`ClientCodecCapabilities`,
   `ClientPlaybackContext`, the `original_http` delivery).
+- **Silo Direct:** `SequencedPlayback` asks Silo Direct only for a start that
+  carries `header_authenticated_media_v1`, which the TV starter adds when
+  `headerAuthenticatedMedia` is true. Cast and audiobook starts leave it out
+  and keep signed addresses; a hand-off does the same. If Silo starts asking
+  Direct some other way, keep hand-offs off it.
+- **Remote:** `TvRoute.Player`'s `remote_command` saved state and
+  `remoteDevices.pendingStart`, which the navigation block reads to keep a
+  phone's Remote on Silo's player.
 - **Up Next:** `CatalogRepository.getEpisodes` and `getSeasons`,
   `nextEpisodeAfter`, `PlayerSettingsStore.autoPlayNextFlow`,
+  `nextUpEnabledFlow` (Next episode Off, December 2026),
   `passOutThresholdFlow` and `nextUpPromptSecondsFlow`, and `TvRoute.Player`'s
-  arguments. `ZidooEndWatch` follows the rule in `TvPlayerViewModel` that
+  arguments. As in `TvPlayerViewModel`'s `skipAutomaticNextUp` and
+  `autoPlayNextEnabled`, Next episode Off offers no next episode and stops
+  every countdown; a shuffle still shows its next pick. `ZidooEndWatch` follows the rule in `TvPlayerViewModel` that
   offers Up Next when playback crosses Show Next Up's point,
   `NextUpPrompt.crossesPromptPoint` (since December 2026 credits markers no
   longer move it); if Silo changes that rule, follow it. The still-watching
@@ -406,10 +450,19 @@ not undo them; the unit tests named in brackets guard the ones they can.
 - **Hand-offs get the original file.** The session asks for Auto quality
   (`PLAYBACK_QUALITY_AUTO`; Silo retired Original and turns it into Auto), is
   planned for the Zidoo player's capabilities (`ZidooStartParams`,
-  `ZidooPlayerCapabilities`), and sends `learned_limit: ignore` while a
+  `ZidooPlayerCapabilities`, the `[zidoo-fork]` edit in
+  `TvVideoPlaybackStarter.kt`), and sends `learned_limit: ignore` while a
   hand-off starts (`ZidooSessionStart`, the `[zidoo-fork]` edit in
   `PlayerInfraModule.kt`), so a bandwidth limit Silo's own player learned on
   the box never turns a hand-off into a transcode (`ZidooSessionStartTest`).
+- **Hand-offs never use Silo Direct.** Silo Direct, added in December 2026,
+  serves Silo's own player from a gateway inside the app, on
+  `http://127.0.0.1:<port>/d/<token>/` addresses that change or close when
+  Silo replans. The Zidoo player can't follow that, so a hand-off asks for
+  signed addresses on the regular connection, as Silo's Cast does
+  (`ZidooSessionStart.isStarting`, `ZidooSessionStartTest`).
+- **Watch Party, phone casts and a phone's Remote stay on Silo's player.**
+  They drive Silo's player directly (`handOffToZidooIfEnabled`).
 - **The relay connects as Silo's own player does.** It uses the player
   transport client (`PLAYER_TRANSPORT_OKHTTP_QUALIFIER`) over HTTP/1.1, tries
   IPv4 before IPv6 (`Ipv4FirstDns`), and carries Silo's local-route marker at
@@ -495,6 +548,10 @@ the repository. Copy into one folder:
 - Silo's `NextUpPrompt.kt` and `BufferingQualityMode.kt` from
   `shared/src/commonMain/.../domain/player/`;
 - a stub `android.util.Log` object with `w`, `i`, `e` and `d` functions;
+- for `ZidooSessionStart`, stub data classes `StartParams(contentId, fileId, capabilities, clientPlaybackContext)`
+  in `org.siloserver.silo.common.player`, and `ClientCodecCapabilities()` and
+  `ClientPlaybackContext(formFactor, appVersion)` in
+  `org.siloserver.silo.model.playback`;
 - the matching tests from `android-shared/src/androidUnitTest/.../player/external/`.
 
 **With downloads** (a small Gradle project, with the versions in
@@ -509,10 +566,12 @@ enough: the Kotlin compiler (`kotlin-compiler-embeddable`, `kotlin-stdlib`,
 compiler itself needs), `kotlinx-serialization-*-jvm`, `junit-4.13.2` and
 `hamcrest-core`. There is no `kotlin-test` jar, so add a small `kotlin.test`
 file that maps `Test` to `org.junit.Test` and `assertEquals`, `assertTrue` and
-the other asserts to `org.junit.Assert`. Compile with
+the other asserts to `org.junit.Assert` (keep `assertEquals` generic,
+`fun <T> assertEquals(expected: T, actual: T)`, or `90_000` and `90_000L`
+compare unequal). Compile with
 `java -cp <compiler jars> org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -Xallow-kotlin-package -no-stdlib -no-reflect -cp <kotlin-stdlib and the library jars> -d out <sources>`
 and run `java -cp out:<jars> org.junit.runner.JUnitCore <test classes>`. In
-December 2026 this ran 70 tests: every External Player test class except
+December 2026 this ran 71 tests: every External Player test class except
 `ZidooStreamRelayTest` (needs OkHttp) and `ZidooPlayerCapabilitiesTest`
 (needs Silo's serializable playback models).
 
@@ -560,3 +619,7 @@ Install the new APK from the Downloader address, then check:
 16. With Still Watching Prompt set to a small number, pausing during an
     episode starts the count again: the Hand-off Log says "Viewer paused or
     seeked", and the next Up Next still counts down.
+17. With Settings → Playback → Next episode set to Off, an episode that plays
+    to its end returns to the show with no Up Next.
+18. Playing a title on the Zidoo from a phone's Silo Remote plays it in
+    Silo's own player, not the Zidoo player.

@@ -4,7 +4,6 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -24,6 +23,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -34,8 +35,8 @@ import java.io.ByteArrayOutputStream
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.siloserver.silo.android.ui.components.SiloDropdownMenu
-import org.siloserver.silo.android.ui.components.SiloDropdownMenuItem
+import org.siloserver.silo.android.ui.components.MediaActionMenu
+import org.siloserver.silo.android.ui.components.MediaActionRow
 import org.siloserver.silo.network.resolveArtworkUrl
 
 private val slotLabels = mapOf(
@@ -84,7 +85,7 @@ internal fun ColumnScope.ArtworkGrid(panel: Panel) {
     val scope = rememberCoroutineScope()
     val api = panel.api
     val slots = panel.target.slots(panel.management.stills)
-    val slot = panel.artworkSlot ?: return
+    val slot = panel.artworkSlot ?: slots.firstOrNull() ?: return
     val resolver = LocalContext.current.contentResolver
     val picked: (Uri?) -> Unit = { uri ->
         val destination = panel.pendingUploadSlot
@@ -105,6 +106,7 @@ internal fun ColumnScope.ArtworkGrid(panel: Panel) {
             panel.artworkDetail = try {
                 api.detail(panel.target.id, panel.target.library)
             } catch (_: CurationException) { null }
+            panel.management.awaitCapabilities()
             panel.images = result
         }
     }
@@ -155,7 +157,7 @@ internal fun ColumnScope.ArtworkGrid(panel: Panel) {
                 if (preview != null && cards.size > 1) {
                     Preview(preview, api.owner.serverUrl, Modifier.fillMaxWidth().height(150.dp))
                 }
-                Text(stringResource(if (api.capabilities?.slotLocks == true) S.curation_artworkNotice else S.curation_artworkLegacy),
+                Text(stringResource(if (panel.management.capabilities?.slotLocks == true) S.curation_artworkNotice else S.curation_artworkLegacy),
                     style = MaterialTheme.typography.bodySmall)
                 if (data.errors.isNotEmpty()) Text(stringResource(S.curation_providersFailed, data.errors.keys.joinToString()))
                 val languages = mapOf("" to stringResource(S.curation_anyLanguage), "*" to stringResource(S.curation_textlessOnlyLabel)) +
@@ -194,17 +196,23 @@ internal fun ColumnScope.ArtworkGrid(panel: Panel) {
                 Icon(Icons.Default.Upload, null)
                 Text(stringResource(S.curation_uploadMenuLabel))
             }
-            SiloDropdownMenu(menu, { menu = false }) {
-                SiloDropdownMenuItem(text = { Text(stringResource(S.curation_uploadFromPhotos)) }, onClick = {
+            MediaActionMenu(menu, { menu = false }) {
+                MediaActionRow(
+                    text = stringResource(S.curation_uploadFromPhotos),
+                    icon = Icons.Outlined.PhotoLibrary,
+                ) {
                     menu = false
                     panel.pendingUploadSlot = slot
                     photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                })
-                SiloDropdownMenuItem(text = { Text(stringResource(S.curation_uploadFromFiles)) }, onClick = {
+                }
+                MediaActionRow(
+                    text = stringResource(S.curation_uploadFromFiles),
+                    icon = Icons.Outlined.FolderOpen,
+                ) {
                     menu = false
                     panel.pendingUploadSlot = slot
                     files.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
-                })
+                }
             }
         }
         Button(enabled = !panel.busy && preview != null && !preview.isCurrent(data.current), onClick = {

@@ -12,7 +12,10 @@ import org.siloserver.silo.model.section.showsWholeList
 import org.siloserver.silo.network.ApiResult
 import org.siloserver.silo.network.DefaultIdentityTransitionBarrier
 import org.siloserver.silo.network.IdentityTransitionBarrier
+import org.siloserver.silo.model.catalog.NotInterested
 import org.siloserver.silo.repository.SectionRepository
+import org.siloserver.silo.repository.port.MembershipPort
+import org.siloserver.silo.repository.withMembership
 import org.siloserver.silo.repository.port.HomeCachePort
 import org.siloserver.silo.network.AuthScopeSnapshot
 import org.siloserver.silo.repository.port.NoOpHomeCachePort
@@ -36,6 +39,7 @@ import kotlin.time.TimeSource
 import org.siloserver.silo.common.i18n.SharedString
 import org.siloserver.silo.common.i18n.UiText
 import org.siloserver.silo.common.i18n.errorText
+import org.siloserver.silo.util.wallClockMillis
 
 data class HomeUiState(
     val membershipReadWitnesses: Set<org.siloserver.silo.repository.MembershipActions.Intent> = emptySet(),
@@ -56,6 +60,8 @@ data class HomeUiState(
     val sectionsFullyResolved: Boolean = true,
     val hasHiddenRows: Boolean = false,
     val error: UiText? = null,
+    /** The first load is over: the server answered, or failed to, and saved rows are no longer waiting on it. */
+    val initialLoadFinished: Boolean = false,
 )
 
 /**
@@ -119,9 +125,17 @@ class HomeViewModel(
     val uiState: StateFlow<HomeUiState> = kotlinx.coroutines.flow.combine(_uiState, mediaActions.memberships.actions) { state, actions ->
         var sections = state.sections
         actions.values.filter { it.baseline != null && it.baseline !in state.membershipReadWitnesses && mediaActions.memberships.current(it.intent) }.forEach { action ->
+            val kind = action.intent.key.kind
+            val present = action.baseline!!.present
             sections = sections.mapItem(action.intent.key.itemId) {
-                if (action.intent.key.kind == org.siloserver.silo.repository.port.MembershipPort.Kind.FAVORITE)
-                    it.withFavorite(action.baseline!!.present) else it.withWatchlist(action.baseline!!.present)
+                it.copy(userState = (it.userState ?: MediaItemUserState()).withMembership(kind, present))
+            }
+            // A title the server marked leaves the rows that suggest it at once.
+            // The server's not_interested user-state event refreshes Home, as
+            // it does for favorites and the watchlist, and that read already
+            // leaves it out (or brings a cleared title back).
+            if (kind == MembershipPort.Kind.NOT_INTERESTED && present) {
+                sections = sections.removingNotInterested(action.intent.key.itemId)
             }
         }
         state.copy(sections = sections)
@@ -163,6 +177,13 @@ class HomeViewModel(
                         // Invalidate reads that began before this save. A failed
                         // or partial refresh must keep the confirmed choices.
                         fetchGeneration++
+                        if (layout.isReset) {
+                            _uiState.update {
+                                it.copy(sections = emptyList(), hasHiddenRows = false, isLoading = true, isRefreshing = false)
+                            }
+                            loadSections()
+                            return@collect
+                        }
                         _uiState.update {
                             it.copy(
                                 sections = layout.arrange(it.sections),
@@ -299,6 +320,7 @@ class HomeViewModel(
             } finally {
                 initialLoads--
             }
+            _uiState.update { it.copy(initialLoadFinished = true) }
             runPendingRealtimeRefresh()
         }
     }
@@ -349,7 +371,7 @@ class HomeViewModel(
             ),
         )
         if (cached != null && cached.sections.isNotEmpty()) {
-            val overlaid = overlayLocalState(pendingLayout?.arrange(cached.sections) ?: cached.sections)
+            val overlaid = overlayLocalState(pendingLayout?.arrange(cached.sections) ?: cached.sections, cached.cachedAtMs)
             if (!mayPublish(owner, bootstrapGeneration)) return
             displayedOwner = owner
             _uiState.update { it.copy(isLoading = false, sections = overlaid, hasHiddenRows = overlaid.isEmpty(), error = null) }
@@ -380,13 +402,14 @@ class HomeViewModel(
      * cards. Local progress wins only when it is ahead of the server snapshot, so
      * an offline replay never makes the visible resume point move backwards.
      */
-    private suspend fun overlayLocalState(sections: List<ResolvedSection>): List<ResolvedSection> {
+    private suspend fun overlayLocalState(sections: List<ResolvedSection>, readAtMs: Long): List<ResolvedSection> {
         val ids = sections.flatMap { section -> section.items.map { it.contentId } }.distinct()
         if (ids.isEmpty()) return sections
         return applyLocalStateOverlay(
             sections = sections,
             contentStates = userItemState.localContentStates(ids),
             progressStates = userItemState.localPlaybackProgressForContent(ids),
+            readAtMs = readAtMs,
         )
     }
 
@@ -417,6 +440,7 @@ class HomeViewModel(
         // refresh fails we keep it rather than replacing it with a blocking error.
         val hadSections = _uiState.value.sections.isNotEmpty()
         val networkStarted = TimeSource.Monotonic.markNow()
+        var readAtMs = wallClockMillis()
         var observationReported = false
         fun report(outcome: HomeLoadOutcome, sections: List<ResolvedSection> = emptyList()) {
             if (observationReported) return
@@ -437,7 +461,7 @@ class HomeViewModel(
         // Only with no acknowledged membership change: a joined read may predate one, and
         // must not vouch for it through the witnesses captured above.
         val read = if (trigger == HomeLoadTrigger.INITIAL && membershipWitnesses.isEmpty() && (layoutRevision ?: 0L) == 0L) {
-            sectionRepository.getHomeSectionsJoiningRead(owner)
+            sectionRepository.getHomeSectionsJoiningRead(owner) { readAtMs = it }
         } else {
             sectionRepository.getHomeSections(owner)
         }
@@ -465,7 +489,7 @@ class HomeViewModel(
                 // Don't persist a partially-resolved home over a good cached one.
                 val fullyResolved = hydration.fullyResolved
 
-                val overlaid = overlayLocalState(resolved)
+                val overlaid = overlayLocalState(resolved, readAtMs)
                 val hasHiddenRows = if (!hasVisibleCards(resolved)) {
                     homeLayouts?.hasHiddenRows(owner) ?: _uiState.value.hasHiddenRows
                 } else false
@@ -514,7 +538,7 @@ class HomeViewModel(
                 ) {
                     cacheLock.withLock {
                         if (layoutRevision == homeLayoutChanges?.revision?.value) {
-                            homeCache.cacheHomeV2(resolved, owner, artworkFingerprint) {
+                            homeCache.cacheHomeV2(resolved, owner, artworkFingerprint, readAtMs) {
                                 generation == fetchGeneration && displayedOwner == owner
                             }
                         }
@@ -645,7 +669,7 @@ class HomeViewModel(
                     cacheLock.withLock {
                         val artworkFingerprint = homeCache.artworkFingerprint()
                         val cached = homeCache.getCachedHomeV2(owner) ?: return@withLock
-                        homeCache.cacheHomeV2(cached.sections.removingFromProgressRows { it.removed() }, owner, artworkFingerprint) {
+                        homeCache.cacheHomeV2(cached.sections.removingFromProgressRows { it.removed() }, owner, artworkFingerprint, cached.cachedAtMs) {
                             generation == fetchGeneration && displayedOwner == owner
                         }
                     }
@@ -682,6 +706,27 @@ internal fun List<ResolvedSection>.removingFromProgressRows(isRemoved: (SectionI
         section.copy(items = kept, totalCount = if (section.showsWholeList) kept.size else section.totalCount)
     }.filter { it.hasCards }
 
+/**
+ * Drops [contentId] from the rows a Not interested title leaves
+ * ([NotInterested.hidingSectionTypes]); a row left empty goes too. A row that
+ * held its whole list still does, so its count follows its cards; a row cut
+ * at its limit keeps a count one lower.
+ */
+internal fun List<ResolvedSection>.removingNotInterested(contentId: String): List<ResolvedSection> =
+    mapNotNull { section ->
+        if (section.sectionType.lowercase() !in NotInterested.hidingSectionTypes) return@mapNotNull section
+        section.withRemainingCards(section.items.filterNot { it.contentId == contentId })
+    }
+
+internal fun ResolvedSection.withRemainingCards(kept: List<SectionItem>): ResolvedSection? {
+    val removed = items.size - kept.size
+    if (removed == 0) return if (items == kept) this else copy(items = kept)
+    return copy(
+        items = kept,
+        totalCount = if (showsWholeList) kept.size else (totalCount - removed).coerceAtLeast(kept.size),
+    ).takeIf { it.hasCards }
+}
+
 private fun List<ResolvedSection>.duplicateSectionKeyCount(): Int =
     size - distinctBy(ResolvedSection::id).size
 
@@ -699,9 +744,3 @@ private fun List<ResolvedSection>.mapItem(
 /** Watched and unwatched both reset resume progress, as the server does. */
 private fun SectionItem.withPlayed(played: Boolean): SectionItem =
     copy(userState = (userState ?: MediaItemUserState()).withPlayed(played), positionSeconds = 0.0)
-
-private fun SectionItem.withFavorite(favorite: Boolean): SectionItem =
-    copy(userState = (userState ?: MediaItemUserState()).copy(isFavorite = favorite))
-
-private fun SectionItem.withWatchlist(inWatchlist: Boolean): SectionItem =
-    copy(userState = (userState ?: MediaItemUserState()).copy(inWatchlist = inWatchlist))

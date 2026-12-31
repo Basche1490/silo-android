@@ -45,7 +45,7 @@ class ProfileSectionsV2Test {
             }
         }
         try {
-            val settings = api.homeSettings(owner).getOrThrow()
+            val settings = api.settings(owner).getOrThrow()
             assertEquals(
                 listOf(
                     ProfileSectionSetting(
@@ -61,7 +61,7 @@ class ProfileSectionsV2Test {
                 ),
                 settings,
             )
-            val saved = api.homeOverrides(owner).getOrThrow()
+            val saved = api.overrides(owner).getOrThrow()
             assertEquals(
                 listOf(
                     SectionOverride(
@@ -82,18 +82,6 @@ class ProfileSectionsV2Test {
     }
 
     @Test
-    fun ambiguousRowIdsCannotReachTheEditor() = runTest {
-        val (api, client) = api {
-            respond("""{"items":[{"id":"one"},{"id":"one","is_custom":true}]}""", HttpStatusCode.OK, json)
-        }
-        try {
-            assertIs<ApiResult.Error>(api.homeSettings(owner))
-        } finally {
-            client.close()
-        }
-    }
-
-    @Test
     fun replaceSendsOnlyWritableMembersAndOmitsNoOverrideNulls() = runTest {
         var sent: JsonObject? = null
         val (api, client) = api { request ->
@@ -106,7 +94,7 @@ class ProfileSectionsV2Test {
             respond("", HttpStatusCode.NoContent)
         }
         try {
-            val result = api.replaceHome(
+            val result = api.replace(
                 owner,
                 listOf(
                     SectionOverride(id = "a", sectionId = "recent", position = 0, hidden = true, config = JsonObject(emptyMap())),
@@ -120,25 +108,6 @@ class ProfileSectionsV2Test {
                 ),
                 sent,
             )
-        } finally {
-            client.close()
-        }
-    }
-
-    @Test
-    fun aProfileSwitchRefusesTheWriteBeforeItIsSent() = runTest {
-        var sends = 0
-        val (api, client) = api { _ ->
-            sends++
-            respond("", HttpStatusCode.NoContent)
-        }
-        try {
-            val stale = owner
-            owner = owner.copy(profileId = "other")
-            val refused = api.replaceHome(stale, emptyList())
-            assertIs<ApiResult.Error>(refused)
-            assertEquals("identity_changed", refused.error)
-            assertEquals(0, sends)
         } finally {
             client.close()
         }

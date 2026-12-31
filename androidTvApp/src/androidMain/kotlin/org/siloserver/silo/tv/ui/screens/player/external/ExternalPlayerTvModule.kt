@@ -76,6 +76,8 @@ val externalPlayerTvModule = module {
             shufflePlayback = get<ShuffleFeatureStore>()::playback,
             // Up Next opens past Settings → Playback → Show Next Up's point, as in Silo's own player.
             nextUpPromptSeconds = { playerSettings.nextUpPromptSecondsFlow.first() },
+            // Next episode Off offers no next episode, as in Silo's own player.
+            nextUpEnabled = { playerSettings.nextUpEnabledFlow.first() },
         )
     }
 }

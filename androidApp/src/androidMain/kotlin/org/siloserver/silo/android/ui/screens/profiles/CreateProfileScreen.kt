@@ -17,11 +17,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -67,6 +68,8 @@ fun CreateProfileScreen(
     viewModel: CreateProfileViewModel = koinViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
+    val formScroll = rememberScrollState()
+    val errors = rememberProfileFormErrors(formScroll, state.error)
 
     LaunchedEffect(state.createSuccess) {
         if (state.createSuccess) {
@@ -104,7 +107,7 @@ fun CreateProfileScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(formScroll)
                 .imePadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp),
@@ -119,7 +122,7 @@ fun CreateProfileScreen(
 
             // Preview
             ProfileAvatar(
-                avatar = ProfileAvatarRef(state.selectedAvatar),
+                avatar = ProfileAvatarRef(state.selectedAvatar, state.selectedAvatarUrl),
                 name = state.name.ifBlank { "?" },
                 size = 80.dp,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
@@ -149,6 +152,8 @@ fun CreateProfileScreen(
                 value = state.name,
                 onValueChange = viewModel::onNameChanged,
                 label = stringResource(CommonR.string.profiles_form_name),
+                modifier = errors.nameField,
+                error = state.nameError?.text(),
             )
 
             Spacer(modifier = Modifier.height(24.dp))
@@ -165,8 +170,12 @@ fun CreateProfileScreen(
             Spacer(modifier = Modifier.height(16.dp))
             ProfileAccessControls(
                 access = state.access,
+                advisoryAgeSupport = state.advisoryAgeSupport,
                 libraries = state.libraries,
                 onContentRatingSelected = viewModel::onContentRatingSelected,
+                onMaxAdvisoryAgeSelected = viewModel::onMaxAdvisoryAgeSelected,
+                onRequireAdvisoryAgeToggled = viewModel::onRequireAdvisoryAgeToggled,
+                onMaxPlaybackQualitySelected = viewModel::onMaxPlaybackQualitySelected,
                 onLibraryRestrictionsToggled = viewModel::onLibraryRestrictionsToggled,
                 onLibraryToggled = viewModel::onLibraryToggled,
                 onRetryLibraries = viewModel::loadLibraries,
@@ -198,6 +207,7 @@ fun CreateProfileScreen(
                     onValueChange = viewModel::onPinChanged,
                     label = stringResource(CommonR.string.profiles_form_pin),
                     keyboardType = KeyboardType.NumberPassword,
+                    isSecure = true,
                 )
             }
 
@@ -206,11 +216,7 @@ fun CreateProfileScreen(
             // -- Subtitle mode --
             DropdownField(
                 label = stringResource(CommonR.string.profiles_form_subtitles),
-                selected = subtitleModeLabel(
-                    state.subtitleMode?.replace("_", " ")
-                        ?.replaceFirstChar { it.uppercaseChar() }
-                        ?: "Off",
-                ),
+                selected = subtitleModeLabel(subtitleModeOption(state.subtitleMode)),
                 options = SUBTITLE_MODES,
                 optionLabel = { subtitleModeLabel(it) },
                 onSelected = viewModel::onSubtitleModeSelected,
@@ -220,7 +226,10 @@ fun CreateProfileScreen(
 
             SiloButton(
                 text = stringResource(CommonR.string.newProfile_create),
-                onClick = viewModel::onCreateClick,
+                onClick = {
+                    viewModel.onCreateClick()
+                    errors.reveal(viewModel.uiState.value.nameError, viewModel.uiState.value.error)
+                },
                 isLoading = state.isLoading,
             )
 
@@ -285,12 +294,12 @@ internal fun SwitchRow(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun DropdownField(
+internal fun <T> DropdownField(
     label: String,
     selected: String,
-    options: List<String>,
-    onSelected: (String) -> Unit,
-    optionLabel: @Composable (String) -> String = { it },
+    options: List<T>,
+    onSelected: (T) -> Unit,
+    optionLabel: @Composable (T) -> String,
 ) {
     var expanded by remember { mutableStateOf(false) }
 
@@ -318,7 +327,7 @@ internal fun DropdownField(
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .menuAnchor(MenuAnchorType.PrimaryNotEditable),
+                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
         )
 
         ExposedDropdownMenu(
@@ -339,12 +348,21 @@ internal fun DropdownField(
 }
 
 /**
- * A [SUBTITLE_MODES] entry as the form shows it, or the selected value derived
- * from the stored mode. That derivation turns `forced_only` into "Forced only",
- * which the menu spells "Forced Only", so it has its own string.
+ * The form's value for a stored mode. One that isn't set shows as Auto, the
+ * server's standard default. An administrator can set another default for new
+ * profiles, which the form can't read.
+ */
+internal fun subtitleModeOption(stored: String?): String =
+    if (stored.isNullOrBlank()) "Auto" else stored.replace("_", " ").replaceFirstChar { it.uppercaseChar() }
+
+/**
+ * A [SUBTITLE_MODES] entry as the form shows it, or a [subtitleModeOption]. That
+ * turns `forced_only` into "Forced only", which the menu spells "Forced Only",
+ * so it has its own string.
  */
 @Composable
 internal fun subtitleModeLabel(mode: String): String = when (mode) {
+    "Auto" -> stringResource(CommonR.string.settingsManifest_playback_subtitle_mode_option_auto)
     "Off" -> stringResource(CommonR.string.profiles_subtitleMode_off)
     "Default" -> stringResource(CommonR.string.profiles_subtitleMode_default)
     "Always" -> stringResource(CommonR.string.profiles_subtitleMode_always)

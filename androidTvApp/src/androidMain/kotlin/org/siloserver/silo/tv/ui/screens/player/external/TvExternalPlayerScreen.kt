@@ -237,10 +237,10 @@ private const val PLAYING_CARD_DELAY_MS = 5_000L
 
 /**
  * Up Next after an episode the Zidoo player finished, as Silo's own player
- * offers it: with Auto-Play Next Episode on, the next episode opens after the
+ * offers it: with Next episode on Auto-play, the next episode opens after the
  * countdown chosen in Settings → External Player (10 seconds unless changed);
- * with it off, or once the Still Watching Prompt's limit is reached, it waits
- * for Play Now.
+ * on Ask, or once the Still Watching Prompt's limit is reached, it waits for
+ * Play Now. On Off only a shuffle shows it, without a countdown.
  *
  * In a shuffle it is "Up Next at Random": the next random pick, movie or
  * episode, with Pick Another and Stop Shuffling as in Silo's own player. A
@@ -258,7 +258,10 @@ private fun UpNextCard(
     onBack: () -> Unit,
 ) {
     val shuffle = next.shuffle
-    val autoPlay by playerSettings.autoPlayNextFlow.collectAsState(initial = null)
+    val autoPlaySetting by playerSettings.autoPlayNextFlow.collectAsState(initial = null)
+    val nextUpEnabled by playerSettings.nextUpEnabledFlow.collectAsState(initial = null)
+    // Next episode Off never counts down, even for a shuffle pick, as in Silo's own player.
+    val autoPlay = autoPlaySetting?.let { on -> nextUpEnabled?.let { on && it } }
     val passOutThreshold by playerSettings.passOutThresholdFlow.collectAsState(initial = null)
     val countdownSeconds by externalSettings.upNextCountdownSeconds.collectAsState()
     val threshold = passOutThreshold

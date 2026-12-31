@@ -24,6 +24,8 @@ data class ZidooHandoffArgs(
     val episodeSelectionHandoff: EpisodeSelectionHandoff?,
     val roomId: String?,
     val castLaunchId: String?,
+    /** A phone's Remote started this playback and controls it through Silo's player. */
+    val remoteStart: Boolean = false,
     val shuffleId: String?,
     /** Episodes auto-played in a row before this one, for the "still watching?" limit. */
     val autoAdvanceCount: Int,
@@ -35,8 +37,8 @@ data class ZidooHandoffArgs(
  * Returns true when it did, in which case the caller must not compose the
  * built-in player.
  *
- * Watch Party and phone casts stay on Silo's player, because they drive the
- * player directly. A shuffle pick plays in the Zidoo player, and Up Next then
+ * Watch Party, phone casts and a phone's Remote stay on Silo's player,
+ * because they drive the player directly. A shuffle pick plays in the Zidoo player, and Up Next then
  * offers the shuffle's next random pick. The choice is saved per back-stack
  * entry, so "Play in Silo" after a failed hand-off sticks.
  */
@@ -57,7 +59,8 @@ fun handOffToZidooIfEnabled(
         mutableStateOf(
             settings.enabled.value &&
                 args.roomId == null &&
-                args.castLaunchId == null,
+                args.castLaunchId == null &&
+                !args.remoteStart,
         )
     }
     if (!playExternally) return false
