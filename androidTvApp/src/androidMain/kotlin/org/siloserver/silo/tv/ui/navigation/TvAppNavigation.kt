@@ -2269,6 +2269,7 @@ fun TvAppNavigation(
                         contentId = contentId,
                         libraryId = backStack.arguments?.getString("libraryId")?.toIntOrNull(),
                         preferredFileId = preferredFileId,
+                        versionChosen = versionChosen,
                         preferredQuality = preferredQuality,
                         resumePositionOverride = resumePositionOverride,
                         audioTrackIndex = audioTrackIndex,

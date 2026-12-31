@@ -171,6 +171,7 @@ them all.
 | Their unit tests | `android-shared/src/androidUnitTest/kotlin/org/siloserver/silo/common/player/external/` |
 | Hand-off, foreground service, screens, Up Next, settings group, interface scale, wiring | `androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/ui/screens/player/external/` |
 | Build and release workflow, signing key | `.github/workflows/zidoo-tv-apk.yml`, `.github/zidoo-debug.keystore` |
+| Test of a hand-off's start through Silo's TV starter | `androidTvApp/src/androidUnitTest/kotlin/org/siloserver/silo/tv/ui/screens/player/ZidooHandoffStartTest.kt` |
 | Launcher links that name their server and profile, and its test | `androidTvApp/src/androidMain/kotlin/org/siloserver/silo/tv/profiles/TvLinkAccount.kt`, `androidTvApp/src/androidUnitTest/kotlin/org/siloserver/silo/tv/profiles/TvLinkAccountTest.kt` |
 | Documentation | `docs/zidoo-external-player.md`, `docs/zidoo-updating.md` |
 
@@ -254,9 +255,10 @@ sends:
 
 ```kotlin
 // [zidoo-fork] A Zidoo hand-off is planned for the Zidoo player (see ZidooSessionStart).
-val zidoo = org.siloserver.silo.common.player.external.ZidooSessionStart.startParams()
-val playbackContext = zidoo?.clientPlaybackContext ?: capabilityDetector.detectPlaybackContext(…)
-val capabilities = zidoo?.capabilities ?: precomputedCapabilities.forVideoSource(version)
+val playbackContext = capabilityDetector.detectPlaybackContext(…)
+    .let(org.siloserver.silo.common.player.external.ZidooPlayerCapabilities::playbackContextForHandOff)
+val capabilities = org.siloserver.silo.common.player.external.ZidooPlayerCapabilities.capabilitiesForHandOff(precomputedCapabilities)
+    ?: precomputedCapabilities.forVideoSource(version)
 ```
 
 and as the `headerAuthenticatedMedia` argument of the `startVideoSessionV3(`
@@ -267,13 +269,18 @@ call:
 headerAuthenticatedMedia = !org.siloserver.silo.common.player.external.ZidooSessionStart.isStarting(),
 ```
 
-Until December 2026 the hand-off passed the Zidoo player's capabilities in
-`recoveryStartParams`, and the starter used them. Silo then made the starter
-detect capabilities afresh on every start, so this edit puts them back for a
-hand-off only. Without the second line, Silo would plan the hand-off on Silo
-Direct, whose addresses play only inside Silo (see
-[Behaviour the fork must keep](#behaviour-the-fork-must-keep)). If Silo changes either line, keep Silo's new value after `?:` or behind
-the `!isStarting()` check.
+While a hand-off starts, the first lines widen Silo's own detection to the
+Zidoo player's (`ZidooPlayerCapabilities`); every other start gets Silo's
+values unchanged. Until December 2026 the hand-off passed the Zidoo player's
+capabilities in `recoveryStartParams`, and the starter used them. Silo then
+made the starter detect capabilities afresh on every start, so this edit puts
+them back for a hand-off only. Without the second edit, Silo would plan the
+hand-off on Silo Direct, whose addresses play only inside Silo (see
+[Behaviour the fork must keep](#behaviour-the-fork-must-keep)). If Silo
+changes these lines, keep Silo's new detection call in front of
+`.let(…playbackContextForHandOff)`, Silo's new capabilities after `?:`, and
+Silo's new value behind the `!isStarting()` check. `ZidooHandoffStartTest`
+runs the real starter and fails if the edit stops taking effect.
 
 **`shared/src/androidMain/kotlin/org/siloserver/silo/network/SecureSharedPrefs.kt`**,
 in `createSecureSharedPrefs`, ahead of Silo's own code, which moved into
@@ -281,7 +288,8 @@ in `createSecureSharedPrefs`, ahead of Silo's own code, which moved into
 
 ```kotlin
 // [zidoo-fork] A lost or corrupt Keystore key ... start signed out.
-repeat(2) { try { return openSecurePrefs(appContext) } catch (_: Exception) { } }
+repeat(3) { attempt -> if (attempt > 0) Thread.sleep(500); try { return openSecurePrefs(appContext) } catch (e: Exception) { failure = e } }
+Log.w("SecureSharedPrefs", "Saved sign-ins could not be opened; clearing them", failure)
 appContext.deleteSharedPreferences(SECURE_PREFS_NAME)
 // then delete MasterKey.DEFAULT_MASTER_KEY_ALIAS from the AndroidKeyStore
 return openSecurePrefs(appContext)
@@ -289,8 +297,10 @@ return openSecurePrefs(appContext)
 
 Without it, a Keystore key that Android lost or corrupted (some TV boxes after
 a firmware update) crashes the app on every launch until its data is cleared.
-With it, the app opens signed out: saved servers and sign-ins are gone and have
-to be added again, and launcher links only match servers that are saved. If
+With it, the app tries three times, half a second apart, in case the Keystore
+was only busy, and then opens signed out: saved servers and sign-ins are gone
+and have to be added again, and launcher links only match servers that are
+saved. The wipe is logged as `SecureSharedPrefs` in the system log. If
 Silo changes the body of `createSecureSharedPrefs`, keep Silo's new body inside
 `openSecurePrefs` and keep the retry above it.
 
@@ -305,7 +315,8 @@ import org.siloserver.silo.tv.ui.screens.player.external.handOffToZidooIfEnabled
 and, in the `TvRoute.Player` destination, a block just before Silo's own
 player is composed (before the `TvPlayerScreen(` call and the playback-display
 binding that precedes it). It passes the destination's values (content id,
-file, quality, resume position, tracks, room, cast launch, whether a phone's
+file, whether the viewer picked that version on the title page
+(`versionChosen`), quality, resume position, tracks, room, cast launch, whether a phone's
 Remote started it (`remoteStart = remoteStart != null`), shuffle, auto-advance
 count) to `handOffToZidooIfEnabled`, returns from the destination
 when it took over, and, for Up Next, opens the next episode's or shuffle
@@ -395,7 +406,9 @@ are the dependencies to check:
   the starter's `preferredQualityOverride` and `playbackQualityIntent`.
 - **Streaming:** `resolvePlaybackStreamUrl`, the server accepting the access
   token as `Authorization: Bearer` (the relay) and as a `token` query
-  parameter on the stream address (Direct Stream Link). The relay sends its
+  parameter on the stream address (Direct Stream Link). The relay sends the
+  token straight to the server's own address, as Silo's player does; a stream
+  on another host gets it only after that host answers 401 or 403. The relay sends its
   requests through Silo's video player client (`PLAYER_TRANSPORT_OKHTTP_QUALIFIER`)
   and marks them for the local route as Silo's player does
   (`LocalRoutes.state`, `LocalRouteHeaders.MEDIA`, `httpOrigin`).
@@ -449,9 +462,10 @@ not undo them; the unit tests named in brackets guard the ones they can.
 
 - **Hand-offs get the original file.** The session asks for Auto quality
   (`PLAYBACK_QUALITY_AUTO`; Silo retired Original and turns it into Auto), is
-  planned for the Zidoo player's capabilities (`ZidooStartParams`,
-  `ZidooPlayerCapabilities`, the `[zidoo-fork]` edit in
-  `TvVideoPlaybackStarter.kt`), and sends `learned_limit: ignore` while a
+  planned for the Zidoo player's capabilities (`ZidooPlayerCapabilities`,
+  the `[zidoo-fork]` edit in `TvVideoPlaybackStarter.kt`,
+  `ZidooHandoffStartTest`), keeps the version the viewer picked on the title
+  page (`versionChosen`), and sends `learned_limit: ignore` while a
   hand-off starts (`ZidooSessionStart`, the `[zidoo-fork]` edit in
   `PlayerInfraModule.kt`), so a bandwidth limit Silo's own player learned on
   the box never turns a hand-off into a transcode (`ZidooSessionStartTest`).
@@ -460,7 +474,7 @@ not undo them; the unit tests named in brackets guard the ones they can.
   `http://127.0.0.1:<port>/d/<token>/` addresses that change or close when
   Silo replans. The Zidoo player can't follow that, so a hand-off asks for
   signed addresses on the regular connection, as Silo's Cast does
-  (`ZidooSessionStart.isStarting`, `ZidooSessionStartTest`).
+  (`ZidooSessionStart.isStarting`, `ZidooHandoffStartTest`).
 - **Watch Party, phone casts and a phone's Remote stay on Silo's player.**
   They drive Silo's player directly (`handOffToZidooIfEnabled`).
 - **The relay connects as Silo's own player does.** It uses the player
@@ -469,6 +483,14 @@ not undo them; the unit tests named in brackets guard the ones they can.
   home. Android's `HttpURLConnection` failed away from home, most likely on a
   home server's unreachable IPv6 address. The relay reports what it saw on the
   "Couldn't play" card (`ZidooStreamRelayTest`).
+- **The relay keeps the sign-in token.** One shared server played only once
+  the relay sent Silo's access token, so the token always goes to the
+  server's own address. A stream on another host is asked for without it
+  first and gets it if that host answers 401 or 403 (the Hand-off Log shows
+  "the stream's host asked for a sign-in"). The owner signs in to several
+  servers, some shared, and reaches their own by its web address, from home
+  and away, so don't tie the relay to one server or to a local address
+  (`ZidooStreamRelayTest`).
 - **Direct Stream Link stays a setting, off by default.** It gives the Zidoo
   player the stream address with `token=`, as Plex links carry their token.
   The relay is the default because it keeps the token out of the address and
@@ -543,15 +565,10 @@ the External Player tests are plain Kotlin and can still run there, outside
 the repository. Copy into one folder:
 
 - from `android-shared/src/androidMain/.../player/external/`: every file
-  except `ZidooPlayerCapabilities.kt`, and `ZidooStreamRelay.kt` unless OkHttp
-  is available;
+  except `ZidooPlayerCapabilities.kt`;
 - Silo's `NextUpPrompt.kt` and `BufferingQualityMode.kt` from
   `shared/src/commonMain/.../domain/player/`;
 - a stub `android.util.Log` object with `w`, `i`, `e` and `d` functions;
-- for `ZidooSessionStart`, stub data classes `StartParams(contentId, fileId, capabilities, clientPlaybackContext)`
-  in `org.siloserver.silo.common.player`, and `ClientCodecCapabilities()` and
-  `ClientPlaybackContext(formFactor, appVersion)` in
-  `org.siloserver.silo.model.playback`;
 - the matching tests from `android-shared/src/androidUnitTest/.../player/external/`.
 
 **With downloads** (a small Gradle project, with the versions in
@@ -564,23 +581,27 @@ enough: the Kotlin compiler (`kotlin-compiler-embeddable`, `kotlin-stdlib`,
 `kotlin-reflect`, `kotlin-script-runtime`, `kotlin-daemon-embeddable`,
 `trove4j`, `annotations`, plus `kotlinx-coroutines-core-jvm`, which the
 compiler itself needs), `kotlinx-serialization-*-jvm`, `junit-4.13.2` and
-`hamcrest-core`. There is no `kotlin-test` jar, so add a small `kotlin.test`
-file that maps `Test` to `org.junit.Test` and `assertEquals`, `assertTrue` and
+`hamcrest-core`. For the relay, also fetch `okhttp-jvm` (the version in
+`gradle/libs.versions.toml`) and the `okio-jvm` its POM names from
+`repo1.maven.org`; they need a newer `kotlin-stdlib` at run time (2.2.x from
+the same place), while the compiler keeps Gradle's. There is no `kotlin-test`
+jar, so add a small `kotlin.test` file that maps `Test` to `org.junit.Test`
+and `assertEquals`, `assertTrue`, `assertContentEquals`, `assertFailsWith` and
 the other asserts to `org.junit.Assert` (keep `assertEquals` generic,
 `fun <T> assertEquals(expected: T, actual: T)`, or `90_000` and `90_000L`
 compare unequal). Compile with
-`java -cp <compiler jars> org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -Xallow-kotlin-package -no-stdlib -no-reflect -cp <kotlin-stdlib and the library jars> -d out <sources>`
+`java -cp <compiler jars> org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -Xallow-kotlin-package -Xskip-metadata-version-check -no-stdlib -no-reflect -cp <kotlin-stdlib and the library jars> -d out <sources>`
 and run `java -cp out:<jars> org.junit.runner.JUnitCore <test classes>`. In
-December 2026 this ran 71 tests: every External Player test class except
-`ZidooStreamRelayTest` (needs OkHttp) and `ZidooPlayerCapabilitiesTest`
-(needs Silo's serializable playback models).
+December 2026 this ran 83 tests: every External Player test class except
+`ZidooPlayerCapabilitiesTest` (needs Silo's serializable playback models).
 
 To check how the coordinator feeds Silo's markers to the skips, also copy
 Silo's `shared/.../domain/player/MarkerTimeline.kt`, with stub
 `TimeRange(start, end)` and `MarkerSegment(kind, startSeconds, endSeconds)`
 data classes in `org.siloserver.silo.model.catalog`.
 
-The tests that cannot run this way run in the GitHub Action.
+The tests that cannot run this way, `ZidooPlayerCapabilitiesTest` and the
+Robolectric `ZidooHandoffStartTest`, run in the GitHub Action.
 
 ## After an update: check on the Zidoo
 
@@ -623,3 +644,5 @@ Install the new APK from the Downloader address, then check:
     to its end returns to the show with no Up Next.
 18. Playing a title on the Zidoo from a phone's Silo Remote plays it in
     Silo's own player, not the Zidoo player.
+19. On a title with two versions (for example 4K and 1080p), picking the other
+    version on the title page plays that version in the Zidoo player.

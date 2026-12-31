@@ -59,6 +59,18 @@ object ZidooPlayerCapabilities {
         containers = detected.containers.union(CONTAINERS),
     )
 
+    /**
+     * [detected] widened to the Zidoo player's while a hand-off starts its
+     * session ([ZidooSessionStart]); null for every other start, which keeps
+     * Silo's own. Read by the `[zidoo-fork]` edit in `TvVideoPlaybackStarter.kt`.
+     */
+    fun capabilitiesForHandOff(detected: ClientCodecCapabilities): ClientCodecCapabilities? =
+        if (ZidooSessionStart.isStarting()) capabilities(detected) else null
+
+    /** [detected] describing the Zidoo player while a hand-off starts its session; unchanged for every other start. */
+    fun playbackContextForHandOff(detected: ClientPlaybackContext): ClientPlaybackContext =
+        if (ZidooSessionStart.isStarting()) playbackContext(detected) else detected
+
     /** [detected] with its original-file delivery describing the Zidoo player. */
     fun playbackContext(detected: ClientPlaybackContext): ClientPlaybackContext = detected.copy(
         deliveries = detected.deliveries.mapValues { (deliveryClass, delivery) ->

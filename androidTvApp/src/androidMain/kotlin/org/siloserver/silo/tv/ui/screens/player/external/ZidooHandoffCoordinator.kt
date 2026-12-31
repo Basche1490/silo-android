@@ -41,7 +41,6 @@ import org.siloserver.silo.common.ui.seasonLabel
 import org.siloserver.silo.common.player.PlaybackServerEnd
 import org.siloserver.silo.common.player.PlaybackSessionLifecycle
 import org.siloserver.silo.common.player.PlaybackSessionManager
-import org.siloserver.silo.common.player.StartParams
 import org.siloserver.silo.common.player.resolvePlaybackStreamUrl
 import org.siloserver.silo.common.player.external.ExternalPlayerSettings
 import org.siloserver.silo.common.player.external.PlexToZidooLaunch
@@ -183,12 +182,6 @@ class ZidooHandoffCoordinator(
     private val zidoo: ZidooPlayerApi,
     /** Looks up the next episode for Up Next. */
     private val catalogRepository: CatalogRepository,
-    /**
-     * The capabilities the session is planned for: the Zidoo player's rather
-     * than Silo's own, so the server sends the file untouched. A failure plans
-     * for Silo's player, as the starter normally does.
-     */
-    private val zidooStartParams: suspend (VideoPlaybackStartRequest) -> StartParams,
     /**
      * Told whenever [isHandingOff] may have changed: the Zidoo player paused or
      * resumed, or a hand-off ended. The TV app forwards it to the profile
@@ -430,9 +423,7 @@ class ZidooHandoffCoordinator(
 
             // Planned for the Zidoo player, on signed addresses without Silo
             // Direct, and with learned_limit: ignore (see ZidooSessionStart).
-            val started = ZidooSessionStart.handingOff(zidooCapabilities(request)) {
-                starter.start(request)
-            }
+            val started = ZidooSessionStart.handingOff { starter.start(request) }
             val ready = when (val result = started) {
                 is VideoPlaybackStartResult.Ready -> result
                 is VideoPlaybackStartResult.Error -> return fail(runId, result.message, canPlayInSilo = true)
@@ -739,17 +730,6 @@ class ZidooHandoffCoordinator(
         setState(runId, ZidooHandoffState.Failed(runId, message, canPlayInSilo, notPlayed))
     }
 
-    /** The Zidoo player's capabilities for [request]; null, and Silo's own, when they can't be worked out. */
-    private suspend fun zidooCapabilities(request: VideoPlaybackStartRequest): StartParams? =
-        try {
-            zidooStartParams(request)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not describe the Zidoo player; planning for Silo's player", e)
-            null
-        }
-
     /**
      * Silo's stream of the original file, as the plan names it (with its signed
      * `st` reference, without a sign-in). Null when the server planned anything
@@ -827,6 +807,8 @@ class ZidooHandoffCoordinator(
                 client = relayClient,
                 upstreamHeaders = localRouteMarker(upstream, ready),
                 log = { handoffLog.add("Relay: $it") },
+                // As Silo's own player: the token goes straight to the server's own address only.
+                sendTokenFirst = httpOrigin(upstream) == httpOrigin(ready.serverUrl),
             )
         } catch (e: Exception) {
             Log.w(TAG, "Could not start the stream relay; giving the Zidoo player a direct link", e)

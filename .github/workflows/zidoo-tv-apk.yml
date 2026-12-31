@@ -193,8 +193,9 @@ jobs:
 
       - name: Run the fork's unit tests
         if: steps.plan.outputs.skip != 'true'
-        # The External Player tests, and the tests for the launcher-link edits
-        # in the TV navigation. Each --tests applies to the task before it.
+        # The External Player tests, the tests for the launcher-link edits in
+        # the TV navigation, and the hand-off start through Silo's TV starter.
+        # Each --tests applies to the task before it.
         run: |
           ./gradlew \
             -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
@@ -203,6 +204,7 @@ jobs:
             :androidTvApp:testDebugUnitTest \
             --tests 'org.siloserver.silo.tv.profiles.TvLinkAccountTest' \
             --tests 'org.siloserver.silo.tv.ui.navigation.TvAudiobookRoutingTest' \
+            --tests 'org.siloserver.silo.tv.ui.screens.player.ZidooHandoffStartTest' \
             --max-workers=2
 
       - name: Build the TV APK

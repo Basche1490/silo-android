@@ -17,6 +17,8 @@ data class ZidooHandoffArgs(
     val contentId: String,
     val libraryId: Int?,
     val preferredFileId: Int?,
+    /** The viewer picked [preferredFileId] on the title page: the server may not swap it for another version. */
+    val versionChosen: Boolean = false,
     val preferredQuality: String?,
     val resumePositionOverride: Double?,
     val audioTrackIndex: Int?,
@@ -70,6 +72,7 @@ fun handOffToZidooIfEnabled(
             libraryId = args.libraryId,
             contentId = args.contentId,
             preferredFileId = args.preferredFileId,
+            versionChosen = args.versionChosen,
             roomId = null,
             resumePositionOverride = args.resumePositionOverride,
             audioTrackIndex = args.audioTrackIndex,

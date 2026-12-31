@@ -8,6 +8,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URI
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -23,6 +24,7 @@ class ZidooStreamRelayTest {
     private val seenQuery = CopyOnWriteArrayList<String?>()
     private val seenMethods = CopyOnWriteArrayList<String>()
     private val validToken = AtomicReference("fresh")
+    private val requiresSignIn = AtomicBoolean(true)
 
     // A stand-in for Silo's /api/v2/stream route: bearer auth, byte ranges, HEAD.
     private val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -43,7 +45,7 @@ class ZidooStreamRelayTest {
         seenAuth += auth
         seenQuery += exchange.requestURI.rawQuery
         seenMethods += exchange.requestMethod
-        if (auth != "Bearer ${validToken.get()}") {
+        if (requiresSignIn.get() && auth != "Bearer ${validToken.get()}") {
             exchange.sendResponseHeaders(401, -1)
             exchange.close()
             return
@@ -66,8 +68,9 @@ class ZidooStreamRelayTest {
         exchange.close()
     }
 
-    private fun relay(token: () -> String? = { validToken.get() }) =
-        ZidooStreamRelay(upstreamUrl, "video.mkv", token, tokenRenewalWaitMs = 3_000).also { relays += it }
+    private fun relay(sendTokenFirst: Boolean = true, token: () -> String? = { validToken.get() }) =
+        ZidooStreamRelay(upstreamUrl, "video.mkv", token, tokenRenewalWaitMs = 3_000, sendTokenFirst = sendTokenFirst)
+            .also { relays += it }
 
     private fun open(url: String, method: String = "GET", range: String? = null): HttpURLConnection =
         (URI(url).toURL().openConnection() as HttpURLConnection).apply {
@@ -111,6 +114,28 @@ class ZidooStreamRelayTest {
         assertEquals("bytes", connection.getHeaderField("Accept-Ranges"))
         assertEquals("video/x-matroska", connection.getHeaderField("Content-Type"))
         assertEquals("HEAD", seenMethods.single())
+    }
+
+    @Test
+    fun aStreamOnAnotherHostThatNeedsNoSignInNeverGetsTheToken() {
+        requiresSignIn.set(false)
+        val relay = relay(sendTokenFirst = false)
+
+        repeat(2) { open(relay.url, range = "bytes=0-9").inputStream.use { it.readBytes() } }
+
+        assertEquals(listOf<String?>(null, null), seenAuth.toList())
+    }
+
+    @Test
+    fun aStreamOnAnotherHostThatAsksForASignInGetsTheTokenFromThenOn() {
+        val relay = relay(sendTokenFirst = false)
+
+        val first = open(relay.url, range = "bytes=0-9")
+        assertEquals(206, first.responseCode)
+        assertContentEquals(body.copyOfRange(0, 10), first.inputStream.use { it.readBytes() })
+        open(relay.url, range = "bytes=10-19").inputStream.use { it.readBytes() }
+
+        assertEquals(listOf(null, "Bearer fresh", "Bearer fresh"), seenAuth.toList())
     }
 
     @Test

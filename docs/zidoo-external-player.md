@@ -222,7 +222,7 @@ New files (no clash possible):
 | Audio and subtitle index translation | `android-shared/.../player/external/ZidooTrackMapping.kt` |
 | Settings store | `android-shared/.../player/external/ExternalPlayerSettings.kt` |
 | Stream relay for the Zidoo player | `android-shared/.../player/external/ZidooStreamRelay.kt` |
-| Capabilities the server plans for | `android-shared/.../player/external/ZidooPlayerCapabilities.kt`, `androidTvApp/.../player/external/ZidooStartParams.kt` |
+| Capabilities the server plans for | `android-shared/.../player/external/ZidooPlayerCapabilities.kt`, `ZidooSessionStart.kt` |
 | Interface size on low-density boxes | `androidTvApp/.../player/external/TvInterfaceScale.kt` |
 | Hand-off log and its viewer | `android-shared/.../player/external/ZidooHandoffLog.kt`, `androidTvApp/.../player/external/TvHandoffLogDialog.kt` |
 | Unit tests for all of the above | `android-shared/src/androidUnitTest/.../player/external/` |
@@ -242,7 +242,7 @@ Edits to Silo's own files, each marked `[zidoo-fork]` (`git grep "\[zidoo-fork\]
 | `androidTvApp/src/androidMain/AndroidManifest.xml` | `<queries>` for PlexToZidoo; the foreground service |
 | `androidTvApp/.../tv/di/AndroidTvModule.kt` | `includes(externalPlayerTvModule)`; `isCasting = ZidooHandoffCoordinator::isHandingOffNow` on the profile tracker, so Zidoo playback counts as using the profile |
 | `android-shared/.../common/di/PlayerInfraModule.kt` | `bufferingQualityMode = { ZidooSessionStart.bufferingQualityMode { ... } }` on the video session manager, so a hand-off's start ignores learned bandwidth limits and every other start keeps the profile's setting |
-| `androidTvApp/.../tv/ui/screens/player/TvVideoPlaybackStarter.kt` | While a hand-off starts, the starter sends the Zidoo player's capabilities and playback context (`ZidooSessionStart.startParams()`) and `headerAuthenticatedMedia = false`, so the session is planned for the Zidoo player and never on Silo Direct |
+| `androidTvApp/.../tv/ui/screens/player/TvVideoPlaybackStarter.kt` | While a hand-off starts, the starter sends the Zidoo player's capabilities and playback context (`ZidooPlayerCapabilities.capabilitiesForHandOff` and `playbackContextForHandOff`) and `headerAuthenticatedMedia = false`, so the session is planned for the Zidoo player and never on Silo Direct |
 | `androidTvApp/.../tv/ui/navigation/TvAppNavigation.kt` | `handOffToZidooIfEnabled(...)` in the `TvRoute.Player` destination, just before Silo's player is composed; its `onPlayNext` opens the next episode's or shuffle pick's `TvRoute.Player` (with the shuffle id) in place of this one |
 | `androidTvApp/.../tv/ui/screens/settings/TvSettingsScreen.kt` | `item { TvExternalPlayerSettingsGroup() }` at the end of the General pane |
 | `androidTvApp/.../tv/ui/navigation/TvAppNavigation.kt` | [Launcher links](#launcher-links): the deep-link collector opens the account a link names before the title, and passes Play from Start to the player |
@@ -274,7 +274,9 @@ stream address on the box itself, `http://127.0.0.1:<port>/<random>/video.mkv`
 (with the file's own extension). Behind that address is a small relay in
 Silo that forwards each request to the session's stream on your server,
 signed with Silo's current access token, the way Silo's own player signs
-its requests. It connects as Silo's own player does, through that player's
+its requests. If the server hands out a stream on another host, the relay
+first asks without the token and sends it only if that host asks for a
+sign-in; the Hand-off Log notes when it does. It connects as Silo's own player does, through that player's
 connection pool, so connections are reused instead of opened for every
 request, and to your server's local address while the box is at home (when
 Silo shows "Connected on your local network"). It tries a server's IPv4

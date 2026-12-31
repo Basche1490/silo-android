@@ -51,9 +51,7 @@ val externalPlayerTvModule = module {
             log.add("Silo started")
         }
     }
-    single { ZidooStartParams(detector = get(), playerSettings = get()) }
     single {
-        val startParams = get<ZidooStartParams>()
         val playerSettings = get<PlayerSettingsStore>()
         ZidooHandoffCoordinator(
             appContext = androidContext(),
@@ -63,9 +61,6 @@ val externalPlayerTvModule = module {
             settings = get(),
             zidoo = get(),
             catalogRepository = get(),
-            // Plan for the Zidoo player, so the server sends the file untouched
-            // instead of converting it for Silo's own player.
-            zidooStartParams = startParams::forRequest,
             // Zidoo playback is playback on another screen: tell the profile
             // tracker when it pauses, resumes or ends, as the phone does for Cast.
             onPlaybackActivityChanged = { get<ProfileAwayTracker>().onRemotePlaybackChanged() },

@@ -269,14 +269,14 @@ class TvVideoPlaybackStarter(
                 )
 
             // [zidoo-fork] A Zidoo hand-off is planned for the Zidoo player (see ZidooSessionStart).
-            val zidoo = org.siloserver.silo.common.player.external.ZidooSessionStart.startParams()
-            val playbackContext = zidoo?.clientPlaybackContext ?: capabilityDetector.detectPlaybackContext(
+            val playbackContext = capabilityDetector.detectPlaybackContext(
                 formFactor = "tv",
                 appVersion = BuildConfig.VERSION_NAME,
                 dolbyVision = dolbyVision,
                 capabilities = precomputedCapabilities,
-            )
-            val capabilities = zidoo?.capabilities ?: precomputedCapabilities.forVideoSource(version)
+            ).let(org.siloserver.silo.common.player.external.ZidooPlayerCapabilities::playbackContextForHandOff)
+            val capabilities = org.siloserver.silo.common.player.external.ZidooPlayerCapabilities.capabilitiesForHandOff(precomputedCapabilities)
+                ?: precomputedCapabilities.forVideoSource(version)
             // With no language set, or Original language, look for the item's
             // original language (a series' for an episode) before the default
             // track. Read from the detail cache only; unknown leaves the
