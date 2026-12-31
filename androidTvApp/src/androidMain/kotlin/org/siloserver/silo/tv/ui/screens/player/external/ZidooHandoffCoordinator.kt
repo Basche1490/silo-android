@@ -463,16 +463,24 @@ class ZidooHandoffCoordinator(
             // signs each request with the current token. The direct link
             // carries the token in its address, as Plex's links do: for when
             // Settings asks for it, or a box where the relay cannot start.
-            relay = upstream?.takeUnless { settings.directStreamLink.value }?.let { startRelay(it, path, ready) }
+            // With Send Sign-in With Stream off, neither sends the token: the
+            // server's signed address alone, as Silo's Cast gives it.
+            val signIn = settings.streamSignIn.value
+            relay = upstream?.takeUnless { settings.directStreamLink.value }?.let { startRelay(it, path, ready, signIn) }
             val directToken = sessionManager.getAccessToken()?.takeIf { it.isNotBlank() } ?: ready.accessToken
-            val directLink = upstream?.takeIf { directToken.isNotBlank() }
-                ?.let { PlexToZidooLaunch.withQueryParameter(it, "token", directToken) }
+            val directLink = if (!signIn) {
+                upstream
+            } else {
+                upstream?.takeIf { directToken.isNotBlank() }
+                    ?.let { PlexToZidooLaunch.withQueryParameter(it, "token", directToken) }
+            }
             val streamUrl = relay?.url ?: directLink
             Log.i(TAG, if (relay != null) "Streaming through the relay" else "Streaming by direct link")
+            val withSignIn = if (signIn) "with your sign-in" else "without your sign-in"
             handoffLog.add(
                 when {
-                    relay != null -> "Stream: through Silo's relay, from ${upstream?.let { originOf(it) }}"
-                    directLink != null -> "Stream: direct link to ${upstream?.let { originOf(it) }}"
+                    relay != null -> "Stream: through Silo's relay, from ${upstream?.let { originOf(it) }}, $withSignIn"
+                    directLink != null -> "Stream: direct link to ${upstream?.let { originOf(it) }}, $withSignIn"
                     else -> "Stream: none, the share path only"
                 },
             )
@@ -794,7 +802,7 @@ class ZidooHandoffCoordinator(
     }
 
     /** Starts the relay for [upstream]; null, and a log line, when this box will not let it listen. */
-    private fun startRelay(upstream: String, path: String?, ready: VideoPlaybackStartResult.Ready): ZidooStreamRelay? =
+    private fun startRelay(upstream: String, path: String?, ready: VideoPlaybackStartResult.Ready, signIn: Boolean): ZidooStreamRelay? =
         try {
             ZidooStreamRelay(
                 upstreamUrl = upstream,
@@ -807,8 +815,7 @@ class ZidooHandoffCoordinator(
                 client = relayClient,
                 upstreamHeaders = localRouteMarker(upstream, ready),
                 log = { handoffLog.add("Relay: $it") },
-                // As Silo's own player: the token goes straight to the server's own address only.
-                sendTokenFirst = httpOrigin(upstream) == httpOrigin(ready.serverUrl),
+                sendToken = signIn,
             )
         } catch (e: Exception) {
             Log.w(TAG, "Could not start the stream relay; giving the Zidoo player a direct link", e)

@@ -16,7 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
  * reports a lower screen density than Android TV's standard (Zidoo does).
  * Up Next counts down [UP_NEXT_COUNTDOWN_DEFAULT_SECONDS] seconds, as Silo's
  * own player does, unless another length is chosen. Streams go through the
- * relay unless the direct link is chosen.
+ * relay unless the direct link is chosen, and carry the sign-in unless that is
+ * turned off.
  */
 class ExternalPlayerSettings(private val storage: Storage) {
 
@@ -56,6 +57,16 @@ class ExternalPlayerSettings(private val storage: Storage) {
      */
     val directStreamLink: StateFlow<Boolean> = _directStreamLink.asStateFlow()
 
+    private val _streamSignIn = MutableStateFlow(storage.read(KEY_STREAM_SIGN_IN) ?: true)
+
+    /**
+     * Whether the relay and the direct link send Silo's sign-in (access token)
+     * with the stream. Off, they use only the signed address the server gives
+     * each playback, as Silo's Cast does. On by default: one shared server
+     * played only with the sign-in.
+     */
+    val streamSignIn: StateFlow<Boolean> = _streamSignIn.asStateFlow()
+
     fun setEnabled(value: Boolean) = set(KEY_ENABLED, _enabled, value)
 
     fun setSkipIntro(value: Boolean) = set(KEY_SKIP_INTRO, _skipIntro, value)
@@ -65,6 +76,8 @@ class ExternalPlayerSettings(private val storage: Storage) {
     fun setFitToTv(value: Boolean) = set(KEY_FIT_TO_TV, _fitToTv, value)
 
     fun setDirectStreamLink(value: Boolean) = set(KEY_DIRECT_STREAM_LINK, _directStreamLink, value)
+
+    fun setStreamSignIn(value: Boolean) = set(KEY_STREAM_SIGN_IN, _streamSignIn, value)
 
     fun setUpNextCountdownSeconds(value: Int) {
         if (value !in UP_NEXT_COUNTDOWN_OPTIONS) return
@@ -89,6 +102,7 @@ class ExternalPlayerSettings(private val storage: Storage) {
         private const val KEY_SKIP_CREDITS = "zidoo_skip_credits"
         private const val KEY_UP_NEXT_COUNTDOWN = "zidoo_up_next_countdown_seconds"
         private const val KEY_DIRECT_STREAM_LINK = "zidoo_direct_stream_link"
+        private const val KEY_STREAM_SIGN_IN = "zidoo_stream_sign_in"
 
         /** The lengths Settings offers for the Up Next countdown, in seconds. */
         val UP_NEXT_COUNTDOWN_OPTIONS = listOf(0, 3, 5, 10, 15, 20, 30)

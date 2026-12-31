@@ -38,10 +38,9 @@ import okhttp3.Request as UpstreamRequest
  * - no credential in the address, so none ends up in PlexToZidoo's debug
  *   screen or the Zidoo player's playback history.
  *
- * Silo's own player sends the token only to the server's own address. A
- * stream on another host ([sendTokenFirst] false) is asked for without it
- * first; if that host refuses (401 or 403), the relay sends the token from
- * then on and notes it in [log], so a stream never fails for want of it.
+ * With [sendToken] false (Settings → External Player → Send Sign-in With
+ * Stream off) the relay sends no token and relies on the signed stream
+ * address alone, as Silo's Cast does; a refusal then reaches the player.
  *
  * Only GET and HEAD on the exact path are served, `Range` and `If-Range` are
  * passed through, and every response to the player closes its connection. The
@@ -73,12 +72,9 @@ class ZidooStreamRelay(
     private val log: (String) -> Unit = {},
     /** Upper bound for waiting on a renewed token after the server refused one. */
     private val tokenRenewalWaitMs: Long = 15_000L,
-    /** False for a stream on a host other than the server's own address: the token goes only if that host asks. */
-    sendTokenFirst: Boolean = true,
+    /** False to send no token: the signed stream address alone. */
+    private val sendToken: Boolean = true,
 ) : Closeable {
-
-    @Volatile
-    private var sendToken = sendTokenFirst
 
     private val client = client.newBuilder()
         // HTTP/1.1, as before, so the server's headers (Content-Length above
@@ -220,15 +216,7 @@ class ZidooStreamRelay(
         try {
             var token = if (sendToken) accessToken() else null
             response = fetch(request, token)
-            if (!sendToken && response.code in TOKEN_REFUSED_CODES) {
-                // The stream's host wants a sign-in after all: send Silo's from now on.
-                response.close()
-                sendToken = true
-                log("request $number: the stream's host asked for a sign-in (HTTP ${response.code}); sending Silo's from now on")
-                token = accessToken()
-                response = fetch(request, token)
-            }
-            if (response.code == 401) {
+            if (sendToken && response.code == 401) {
                 // The token ran out. The app renews it within one progress
                 // report, so wait for a different one and try once more.
                 response.close()
@@ -388,7 +376,6 @@ class ZidooStreamRelay(
         private const val UPSTREAM_READ_TIMEOUT_MS = 120_000L
         private const val TOKEN_POLL_MS = 500L
 
-        private val TOKEN_REFUSED_CODES = setOf(401, 403)
         private val FORWARDED_REQUEST_HEADERS = listOf("Range", "If-Range")
         private val RELAYED_RESPONSE_HEADERS = listOf(
             "Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified",

@@ -40,6 +40,7 @@ internal fun TvExternalPlayerSettingsGroup(
     val fitToTv by settings.fitToTv.collectAsState()
     val upNextCountdown by settings.upNextCountdownSeconds.collectAsState()
     val directStreamLink by settings.directStreamLink.collectAsState()
+    val streamSignIn by settings.streamSignIn.collectAsState()
     var choosingCountdown by remember { mutableStateOf(false) }
     var showingLog by remember { mutableStateOf(false) }
     // Checked again on each toggle, so installing PlexToZidoo and coming back is noticed.
@@ -103,9 +104,20 @@ internal fun TvExternalPlayerSettingsGroup(
         )
         SettingsFooterText(
             text = "Gives the Zidoo player a link straight to your Silo server, as Plex does, instead of " +
-                "passing the stream through Silo on this box. The link contains your sign-in, which " +
-                "PlexToZidoo's Debug data shows, and it can expire during a very long film, after which " +
-                "seeking fails.",
+                "passing the stream through Silo on this box. With Send Sign-in With Stream on, the link " +
+                "contains your sign-in, which PlexToZidoo's Debug data shows, and it can expire during a " +
+                "very long film, after which seeking fails.",
+        )
+        SettingsToggleRow(
+            label = "Send Sign-in With Stream",
+            checked = streamSignIn,
+            onCheckedChange = settings::setStreamSignIn,
+            enabled = enabled,
+        )
+        SettingsFooterText(
+            text = "On, Silo adds your sign-in to every stream request, which some servers need. Off, the " +
+                "stream uses only the one-time signed address your server gives each playback, so your " +
+                "sign-in never leaves Silo. If a title doesn't play with this off, turn it back on.",
         )
         SettingsValueRow(
             label = "Hand-off Log",

@@ -134,9 +134,20 @@ your server took to answer, and what went wrong between Silo and the server.
 To play anyway, turn on **Settings → External Player → Direct Stream Link**
 and try again. The Zidoo player then
 streams straight from your Silo server, as it does from Plex, instead of
-through Silo on the box. That link contains your sign-in, so PlexToZidoo's
-Debug data shows it, and it can expire during a very long film, after which
-seeking fails.
+through Silo on the box. That link contains your sign-in (unless **Send
+Sign-in With Stream** is off), so PlexToZidoo's Debug data shows it, and it
+can expire during a very long film, after which seeking fails.
+
+### Send Sign-in With Stream
+
+**Settings → External Player → Send Sign-in With Stream** is on by default:
+the relay adds your Silo sign-in to every request for the video, which some
+servers need. Turned off, neither the relay nor Direct Stream Link sends it;
+the Zidoo player uses only the signed address your server gives each
+playback, as Silo's Cast does, so your sign-in never leaves Silo. To try it,
+turn it off and play something from each server you use, at home and away.
+The Hand-off Log says "without your sign-in" on its Stream line. If a title
+doesn't play (the card says the server refused the video), turn it back on.
 
 **Settings → External Player → Hand-off Log** shows what happened during the
 latest hand-off, step by step: the session, the stream, PlexToZidoo opening,
@@ -274,9 +285,8 @@ stream address on the box itself, `http://127.0.0.1:<port>/<random>/video.mkv`
 (with the file's own extension). Behind that address is a small relay in
 Silo that forwards each request to the session's stream on your server,
 signed with Silo's current access token, the way Silo's own player signs
-its requests. If the server hands out a stream on another host, the relay
-first asks without the token and sends it only if that host asks for a
-sign-in; the Hand-off Log notes when it does. It connects as Silo's own player does, through that player's
+its requests (unless Send Sign-in With Stream is off: then the signed stream
+address alone). It connects as Silo's own player does, through that player's
 connection pool, so connections are reused instead of opened for every
 request, and to your server's local address while the box is at home (when
 Silo shows "Connected on your local network"). It tries a server's IPv4

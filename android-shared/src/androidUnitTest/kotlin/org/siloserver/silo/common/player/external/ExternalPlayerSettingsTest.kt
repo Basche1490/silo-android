@@ -26,6 +26,7 @@ class ExternalPlayerSettingsTest {
         assertEquals(ZidooSkipSettings(skipIntro = true, skipCredits = false), settings.skipSettings())
         assertEquals(10, settings.upNextCountdownSeconds.value)
         assertEquals(false, settings.directStreamLink.value)
+        assertEquals(true, settings.streamSignIn.value)
     }
 
     @Test
@@ -39,6 +40,7 @@ class ExternalPlayerSettingsTest {
             // Not one of the offered lengths: ignored.
             setUpNextCountdownSeconds(7)
             setDirectStreamLink(true)
+            setStreamSignIn(false)
         }
 
         val reloaded = ExternalPlayerSettings(storage)
@@ -47,5 +49,6 @@ class ExternalPlayerSettingsTest {
         assertEquals(ZidooSkipSettings(skipIntro = false, skipCredits = true), reloaded.skipSettings())
         assertEquals(5, reloaded.upNextCountdownSeconds.value)
         assertEquals(true, reloaded.directStreamLink.value)
+        assertEquals(false, reloaded.streamSignIn.value)
     }
 }

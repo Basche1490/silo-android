@@ -68,8 +68,8 @@ class ZidooStreamRelayTest {
         exchange.close()
     }
 
-    private fun relay(sendTokenFirst: Boolean = true, token: () -> String? = { validToken.get() }) =
-        ZidooStreamRelay(upstreamUrl, "video.mkv", token, tokenRenewalWaitMs = 3_000, sendTokenFirst = sendTokenFirst)
+    private fun relay(sendToken: Boolean = true, token: () -> String? = { validToken.get() }) =
+        ZidooStreamRelay(upstreamUrl, "video.mkv", token, tokenRenewalWaitMs = 3_000, sendToken = sendToken)
             .also { relays += it }
 
     private fun open(url: String, method: String = "GET", range: String? = null): HttpURLConnection =
@@ -117,25 +117,24 @@ class ZidooStreamRelayTest {
     }
 
     @Test
-    fun aStreamOnAnotherHostThatNeedsNoSignInNeverGetsTheToken() {
+    fun withoutTheSignInTheSignedAddressAloneIsSent() {
         requiresSignIn.set(false)
-        val relay = relay(sendTokenFirst = false)
+        val relay = relay(sendToken = false)
 
-        repeat(2) { open(relay.url, range = "bytes=0-9").inputStream.use { it.readBytes() } }
+        val connection = open(relay.url, range = "bytes=0-9")
 
-        assertEquals(listOf<String?>(null, null), seenAuth.toList())
+        assertEquals(206, connection.responseCode)
+        assertContentEquals(body.copyOfRange(0, 10), connection.inputStream.use { it.readBytes() })
+        assertEquals(listOf<String?>(null), seenAuth.toList())
+        assertEquals("st=signed.ref", seenQuery.single())
     }
 
     @Test
-    fun aStreamOnAnotherHostThatAsksForASignInGetsTheTokenFromThenOn() {
-        val relay = relay(sendTokenFirst = false)
+    fun withoutTheSignInARefusalReachesThePlayerWithoutARetry() {
+        val relay = relay(sendToken = false)
 
-        val first = open(relay.url, range = "bytes=0-9")
-        assertEquals(206, first.responseCode)
-        assertContentEquals(body.copyOfRange(0, 10), first.inputStream.use { it.readBytes() })
-        open(relay.url, range = "bytes=10-19").inputStream.use { it.readBytes() }
-
-        assertEquals(listOf(null, "Bearer fresh", "Bearer fresh"), seenAuth.toList())
+        assertEquals(401, open(relay.url, range = "bytes=0-9").responseCode)
+        assertEquals(listOf<String?>(null), seenAuth.toList())
     }
 
     @Test

@@ -406,9 +406,9 @@ are the dependencies to check:
   the starter's `preferredQualityOverride` and `playbackQualityIntent`.
 - **Streaming:** `resolvePlaybackStreamUrl`, the server accepting the access
   token as `Authorization: Bearer` (the relay) and as a `token` query
-  parameter on the stream address (Direct Stream Link). The relay sends the
-  token straight to the server's own address, as Silo's player does; a stream
-  on another host gets it only after that host answers 401 or 403. The relay sends its
+  parameter on the stream address (Direct Stream Link), and, with Send
+  Sign-in With Stream off, the server's signed stream address (`st=`) playing
+  without either, as Silo's Cast plays it. The relay sends its
   requests through Silo's video player client (`PLAYER_TRANSPORT_OKHTTP_QUALIFIER`)
   and marks them for the local route as Silo's player does
   (`LocalRoutes.state`, `LocalRouteHeaders.MEDIA`, `httpOrigin`).
@@ -483,14 +483,16 @@ not undo them; the unit tests named in brackets guard the ones they can.
   home. Android's `HttpURLConnection` failed away from home, most likely on a
   home server's unreachable IPv6 address. The relay reports what it saw on the
   "Couldn't play" card (`ZidooStreamRelayTest`).
-- **The relay keeps the sign-in token.** One shared server played only once
-  the relay sent Silo's access token, so the token always goes to the
-  server's own address. A stream on another host is asked for without it
-  first and gets it if that host answers 401 or 403 (the Hand-off Log shows
-  "the stream's host asked for a sign-in"). The owner signs in to several
-  servers, some shared, and reaches their own by its web address, from home
-  and away, so don't tie the relay to one server or to a local address
-  (`ZidooStreamRelayTest`).
+- **The sign-in stays on by default.** One shared server played only once
+  the relay sent Silo's access token, so **Send Sign-in With Stream**
+  (`ExternalPlayerSettings.streamSignIn`) starts on and sends it exactly as
+  before. Off is the owner's test of the signed address alone: the relay and
+  Direct Stream Link send no token, with no automatic fallback, and the
+  Hand-off Log's Stream line says "without your sign-in". Keep both paths
+  until the owner has tested Off. The owner signs in to several servers, some
+  shared, and reaches their own by its web address, from home and away, so
+  don't tie the relay to one server or to a local address
+  (`ZidooStreamRelayTest`, `ExternalPlayerSettingsTest`).
 - **Direct Stream Link stays a setting, off by default.** It gives the Zidoo
   player the stream address with `token=`, as Plex links carry their token.
   The relay is the default because it keeps the token out of the address and
@@ -617,7 +619,8 @@ Install the new APK from the Downloader address, then check:
 5. Silo's menus are full size (Settings → Interface Size → Fit Interface to
    TV).
 6. Settings → External Player still lists Play in Zidoo Player, the skip
-   options, Up Next Countdown and Direct Stream Link.
+   options, Up Next Countdown, Direct Stream Link and Send Sign-in With Stream
+   (on).
 7. Settings → Playback → Maximum Bitrate is set to no limit. A cap makes the
    server convert large files, which the Zidoo player can't be given.
 8. With Direct Stream Link off, a 4K remux plays through the relay both at
@@ -646,3 +649,6 @@ Install the new APK from the Downloader address, then check:
     Silo's own player, not the Zidoo player.
 19. On a title with two versions (for example 4K and 1080p), picking the other
     version on the title page plays that version in the Zidoo player.
+20. With Send Sign-in With Stream off, a title from each server plays, and the
+    Hand-off Log's Stream line says "without your sign-in". If one doesn't
+    play, turn the setting back on.
