@@ -123,7 +123,7 @@ class ZidooHandoffStartTest {
                 FakePlayerSettingsStore(), lifecycle,
                 ServerReachabilityMonitor(ApiV2Probe(client)::probeFresh, backgroundScope, { null }), NoOpUserItemStatePort,
             )
-            val request = VideoPlaybackStartRequest(contentId = "item", preferredFileId = 41, roomId = null)
+            val request = VideoPlaybackStartRequest(contentId = "item", preferredFileId = 41, roomId = null, resumePositionOverride = null)
             if (handOff) ZidooSessionStart.handingOff { starter.start(request) } else starter.start(request)
         } finally {
             client.close()
